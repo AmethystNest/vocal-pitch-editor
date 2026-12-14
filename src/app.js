@@ -191,6 +191,8 @@
 
     playing: false,
     playSource: null,
+    playGain: null,
+    fadingPlayback: null,  // one outgoing source, at most one deferred refresh
     playStartCtxTime: 0,
     playStartOffsetSec: 0,
 
@@ -206,6 +208,7 @@
     undoStack: [],
     undoLimit: 10,
     redoStack: [],
+    formantHistory: {},
     scaleRoot: 0, scaleType: 'chromatic',
 
     mode: 'note',       // 'note' (drag whole blob) | 'line' (free-hand paint the curve)
@@ -277,19 +280,21 @@
 
 
   function ensureAudioContext() {
-    if (!S.audioCtx) {
+    if (!S.audioCtx || S.audioCtx.state === 'closed') {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) throw new Error('このSafariではWeb Audioを利用できません');
-      S.audioCtx = new AC();
+      const ac = S.audioCtx = new AC();
+      ac.addEventListener('statechange', () => {
+        if (S.audioCtx === ac && (ac.state === 'interrupted' || ac.state === 'closed')) stopForInterruption();
+      });
     }
     return S.audioCtx;
   }
 
   async function unlockAudio() {
     const ac = ensureAudioContext();
-    if (ac.state === 'suspended') {
-      try { await ac.resume(); } catch (e) {}
-    }
+    if (ac.state === 'suspended' || ac.state === 'interrupted') await ac.resume();
+    if (ac.state !== 'running') throw new Error('音声を再開できません。もう一度タップしてください。');
     return ac;
   }
 
@@ -509,7 +514,9 @@
     if (file.size > 300 * 1024 * 1024) {
       throw new Error('ファイルが大きすぎます。300MB以下を推奨します');
     }
-    const ac = await unlockAudio();
+    // Decoding does not need playback permission. A suspended resume promise
+    // can remain pending until the next gesture while the picker is open.
+    const ac = ensureAudioContext();
     if (IS_IOS) {
       const estimatedMB = await estimateWavMemoryMB(file, ac.sampleRate) ??
         await estimateCompressedAudioMemoryMB(file, ac.sampleRate);
@@ -541,40 +548,35 @@
   document.addEventListener('touchend', () => { unlockAudio().catch(() => {}); }, { once: true, passive: true });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      cancelActiveInteraction();
-      // iOS may suspend/kill background audio contexts; stop cleanly so
-      // returning to Safari does not leave a stale source/play state.
-      try { stopPlayback(); } catch (e) {}
-      try { stopReference(); } catch (e) {}
-      S.soloPreviewGeneration = (S.soloPreviewGeneration || 0) + 1;
-      if (S.soloSource) {
-        try { S.soloSource.onended = null; S.soloSource.stop(); } catch (e) {}
-        S.soloSource = null;
-      }
-    } else {
-      if (WORKER_IS_IOS && !worker) {
-        try { createAudioWorker(); } catch (e) {}
-      }
-      // Safari/PWA can leave an existing AudioContext suspended after a
-      // background/foreground cycle. Resume it opportunistically; if iOS
-      // still requires a gesture, the normal pointer/touch unlock path will
-      // retry on the user's next interaction.
-      if (S.audioCtx && S.audioCtx.state === 'suspended') {
-        S.audioCtx.resume().catch(() => {});
-      }
-    }
+    if (document.hidden) stopForInterruption();
+    else recoverAudio();
   });
-  window.addEventListener('pageshow', () => {
+  function stopForInterruption() {
     cancelActiveInteraction();
+    stopPlayback();
+    stopReference();
+    S.previewSegId = null;
+    S.soloPreviewGeneration = (S.soloPreviewGeneration || 0) + 1;
+    if (S.soloSource) {
+      try { S.soloSource.onended = null; S.soloSource.stop(); } catch (e) {}
+      S.soloSource = null;
+    }
+  }
+  function recoverAudio() {
+    if (document.hidden) return;
     if (WORKER_IS_IOS && !worker) {
       try { createAudioWorker(); } catch (e) {}
     }
-    if (S.audioCtx && S.audioCtx.state === 'suspended') {
-      S.audioCtx.resume().catch(() => {});
+    // Do not restart any source. A failed resume is retried on the next play gesture.
+    if (S.audioCtx && (S.audioCtx.state === 'suspended' || S.audioCtx.state === 'interrupted')) {
+      unlockAudio().catch(() => {});
     }
+  }
+  window.addEventListener('pageshow', () => {
+    cancelActiveInteraction();
+    recoverAudio();
   });
-
+  window.addEventListener('pagehide', stopForInterruption);
 
   const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -602,7 +604,10 @@
     // iPhone Safari does not provide a reliable page-level immersive mode;
     // installed PWA is the intended full-screen path there.
     btn.hidden = !(IS_ANDROID && supported && !IS_STANDALONE);
-    if (!btn.hidden) btn.textContent = document.fullscreenElement ? '⛶' : '⛶';
+    if (!btn.hidden) {
+      btn.setAttribute('aria-pressed', String(!!document.fullscreenElement));
+      btn.title = document.fullscreenElement ? '全画面表示を終了' : 'Androidで全画面表示';
+    }
   }
 
   async function toggleFullscreen() {
@@ -625,22 +630,24 @@
   window.addEventListener('resize', () => setTimeout(resizeCanvas, 50), { passive: true });
   syncFullscreenButton();
 
-  // Register a lightweight offline shell. Navigation stays network-first,
-  // so Netlify updates are not masked by a stale cached index.html.
+  // Keep each installed shell together; update checks still contact sw.js
+  // directly and never force a reload while the user is editing.
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     // A page already controlled by a worker is running an installed version.
     // sw.js activates a new release immediately (skipWaiting + claim), so a
     // controller change means this page's code is now outdated. Never reload
     // automatically: that would discard the user's audio and edits.
-    const hadController = !!navigator.serviceWorker.controller;
+    let hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (hadController) showUpdateNotice();
+      hadController = true;
     });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').then((registration) => {
+      navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((registration) => {
         // An installed iPhone PWA is often resumed rather than relaunched,
         // which skips the browser's navigation-time update check.
         swRegistration = registration;
+        navigator.serviceWorker.ready.then(readLoadedVersion).catch(() => {});
         let lastCheck = Date.now();
         document.addEventListener('visibilitychange', () => {
           if (document.hidden || Date.now() - lastCheck < 10 * 60 * 1000) return;
@@ -661,14 +668,18 @@
   const VERSION_PREFIX = 'vocal-pitch-editor-';
   const versionLabel = $('appVersion'), updateCheckBtn = $('updateCheckBtn');
   if (window.caches && 'serviceWorker' in navigator && location.protocol === 'https:') {
-    caches.keys().then((keys) => {
-      const name = keys.filter((k) => k.startsWith(VERSION_PREFIX)).sort().pop();
-      if (name) {
-        loadedVersion = name.slice(VERSION_PREFIX.length);
-        if (versionLabel) versionLabel.textContent = `バージョン ${loadedVersion.split('-')[0]}`;
-      }
-    }).catch(() => {});
+    readLoadedVersion().catch(() => {});
     if (updateCheckBtn) updateCheckBtn.hidden = false;
+  }
+
+  async function readLoadedVersion() {
+    if (loadedVersion || !window.caches) return;
+    const keys = await caches.keys();
+    const names = keys.filter(k => k.startsWith(VERSION_PREFIX));
+    if (!loadedVersion && names.length === 1) {
+      loadedVersion = names[0].slice(VERSION_PREFIX.length);
+      if (versionLabel) versionLabel.textContent = `バージョン ${loadedVersion.split('-')[0]}`;
+    }
   }
 
   async function checkForUpdate(manual) {
@@ -707,7 +718,15 @@
   }
 
   function releaseAudioMemory() {
+    cancelActiveInteraction();
     S.audioSessionId++;
+    S.editRevision = S.audioRevision = 0;
+    S.formantHistory = {}; // A slider input can outlive its change event.
+    S.selectedSegId = S.lastTapSeg = null;
+    hideInspector();
+    if (S.splitArmed) { S.splitArmed = false; updateSplitBtnUI(); }
+    S.previewSegId = null;
+    resetExportAction($('exportBtn'));
     setRefProgress(null);
     S.analysisDownsampled = false;
     S.analysisSampleRate = null;
@@ -721,6 +740,7 @@
     S.soloPreviewGeneration = (S.soloPreviewGeneration || 0) + 1;
     S.referenceRequestId = (S.referenceRequestId || 0) + 1;
     stopPlayback();
+    S.playStartOffsetSec = 0;
     stopReference();
     if (S.soloSource) {
       try { S.soloSource.onended = null; S.soloSource.stop(); } catch (e) {}
@@ -798,7 +818,10 @@
   function estimateLiveAudioMemoryMB() {
     if (!S.origChannels || !S.origChannels[0]) return 0;
     const frames = S.origChannels[0].length;
-    const originalCopies = 1 + (S.editedChannels ? 1 : 0) + (S.editedBuffer ? 1 : 0);
+    // A live handoff briefly holds the outgoing and incoming AudioBuffers.
+    // The reusable cache usually aliases the active one; count each only once.
+    const buffers = new Set([S.editedBuffer, S.playSource?.buffer, S.fadingPlayback?.src.buffer].filter(Boolean));
+    const originalCopies = 1 + (S.editedChannels ? 1 : 0) + buffers.size;
     const mainBytes = frames * Math.max(1, S.numCh) * 4 * originalCopies;
     const referenceBytes = S.referenceBuffer
       ? S.referenceBuffer.length * S.referenceBuffer.numberOfChannels * 4
@@ -1091,6 +1114,9 @@
   async function playReference() {
     if (!S.referenceBuffer) return;
     stopReference();
+    // A previous main start may still be awaiting unlock or resynthesis.
+    // Cancel that request now; keep any active vocal until the guide unlocks.
+    if (!S.playing) S.playbackGeneration = (S.playbackGeneration || 0) + 1;
     const generation = S.referencePlaybackGeneration = (S.referencePlaybackGeneration || 0) + 1;
     const audioSessionId = S.audioSessionId;
     const referenceRequestId = S.referenceRequestId;
@@ -1332,6 +1358,10 @@
     ctx2d.fillRect(0, 0, w, h);
     if (!S.pitchTrack) { drawEmptyState(w, h); return; }
 
+    // resizeCanvas resets the context. Pitch curves leave round line caps;
+    // restore defaults so a redraw after rotation yields the same grid.
+    ctx2d.lineCap = 'butt';
+    ctx2d.lineJoin = 'miter';
     drawKeyRows(w, h);
     drawGridAndRuler(w, h);
     drawSegments(w, h);
@@ -1651,7 +1681,7 @@
 
   function getPlayheadTime() {
     if (S.playing && S.audioCtx) {
-      return S.playStartOffsetSec + (S.audioCtx.currentTime - S.playStartCtxTime);
+      return S.playStartOffsetSec + Math.max(0, S.audioCtx.currentTime - S.playStartCtxTime);
     }
     return S.playStartOffsetSec;
   }
@@ -1661,7 +1691,8 @@
   // ============================================================
   function tick() {
     if (S.playing) {
-      const dur = S.editedBuffer ? S.editedBuffer.duration : 0;
+      // The cache may be invalidated while the live source is still audible.
+      const dur = S.playSource?.buffer?.duration || 0;
       if (getPlayheadTime() >= dur) { stopPlayback(); S.playStartOffsetSec = 0; }
     }
     if (S.playing || S.refPlaying) {
@@ -1789,8 +1820,8 @@
     const px = e.clientX - rect.left, py = e.clientY - rect.top;
 
     if (py < S.rulerHeight) {
+      S.panning = { mode: 'seek', startTime: getPlayheadTime() };
       seekTo(timeForX(px));
-      S.panning = { mode: 'seek' };
       return;
     }
 
@@ -1843,8 +1874,7 @@
     if (seg) {
       if (S.mode === 'line') {
         const undoSnapshot = rememberBeforeEdit();
-        if (!seg.lineOffsets) seg.lineOffsets = new Float64Array(seg.endFrame - seg.startFrame);
-        seg.autoCurve = false;
+        // paintLineAt initializes offsets only after the drag threshold.
         S.dragging = { kind: 'line', segId: seg.id, startX: px, startY: py, lastX: px, lastY: py, moved: false, undoSnapshot };
       } else {
         S.dragging = {
@@ -1960,7 +1990,7 @@
       S.minMidi = S.panning.originMinMidi ?? S.panning.startMinMidi;
       S.maxMidi = S.panning.originMaxMidi ?? S.panning.startMaxMidi;
     } else if (S.panning && S.panning.mode === 'seek') {
-      seekTo(S.playStartOffsetSec);
+      seekTo(S.panning.startTime);
     }
     S.dragging = null;
     S.panning = null;
@@ -1991,40 +2021,18 @@
   }
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', cancelPointer);
+  canvas.addEventListener('lostpointercapture', cancelPointer);
 
   // pinch-to-zoom (horizontal), anchored at the midpoint between the fingers.
-  let pinchStartDist = null, pinchStartPxPerSec = null, pinchAnchorTime = null, pinchAnchorX = null;
+  let pinchStartDist = null, pinchStartPxPerSec = null, pinchStartView = null;
+  let pinchAnchorTime = null, pinchAnchorX = null;
   canvas.addEventListener('touchstart', (e) => {
-    if (e.touches.length === 2) {
+    if (e.touches.length === 2 && !pinchActive) {
+      // Roll back the first pointer (including a converted note-to-pan)
+      // before taking the pinch snapshot. A cancelled pinch is not a zoom.
+      cancelActiveInteraction();
       pinchActive = true;
-      // Pointer Events also fire for each touch. Retire the first finger's
-      // single-pointer gesture so a pinch cannot move a note or pan the view.
-      let cancelledGesture = false;
-      if (S.dragging && S.dragging.undoSnapshot) {
-        const snapshot = S.dragging.undoSnapshot;
-        S.segments = snapshot.segments.map(cloneSegmentForHistory);
-        S.segments.forEach((seg, index) => { seg.id = index; });
-        S.selectedSegId = snapshot.selectedSegId;
-        hideInspector();
-        updateInspector();
-        cancelledGesture = true;
-      }
-      if (S.panning && S.panning.mode === 'pan') {
-        S.viewStartSec = S.panning.startView;
-        S.minMidi = S.panning.startMinMidi;
-        S.maxMidi = S.panning.startMaxMidi;
-        cancelledGesture = true;
-      }
-      if (activePointerId !== null) {
-        try { canvas.releasePointerCapture(activePointerId); } catch (err) {}
-        activePointerId = null;
-      }
-      S.dragging = null;
-      S.panning = null;
-      if (cancelledGesture) {
-        updateUndoBtn();
-        render();
-      }
+      pinchStartView = S.viewStartSec;
       pinchStartDist = touchDist(e.touches);
       pinchStartPxPerSec = S.pxPerSec;
       const rect = canvas.getBoundingClientRect();
@@ -2054,20 +2062,26 @@
     }
   }
   canvas.addEventListener('touchend', endPinch, { passive: true });
-  canvas.addEventListener('touchcancel', endPinch, { passive: true });
+  canvas.addEventListener('touchcancel', cancelActiveInteraction, { passive: true });
   function cancelActiveInteraction() {
     if (activePointerId !== null) {
       const pointerId = activePointerId;
       cancelPointer({ pointerId });
       try { if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId); } catch (err) {}
     }
-    if (pinchActive) endPinch({ touches: [] });
+    if (pinchActive) {
+      S.pxPerSec = pinchStartPxPerSec;
+      S.viewStartSec = pinchStartView;
+      endPinch({ touches: [] });
+      render();
+    }
   }
-  window.addEventListener('pagehide', cancelActiveInteraction);
-  window.addEventListener('orientationchange', () => {
+  function onRotation() {
     cancelActiveInteraction();
     setTimeout(resizeCanvas, 200);
-  });
+  }
+  window.addEventListener('orientationchange', onRotation);
+  window.screen?.orientation?.addEventListener?.('change', onRotation);
   function touchDist(touches) {
     const dx = touches[0].clientX - touches[1].clientX, dy = touches[0].clientY - touches[1].clientY;
     return Math.hypot(dx, dy);
@@ -2497,6 +2511,7 @@
     updateInspector();
 
     requestAnimationFrame(() => {
+      if (S.selectedSegId !== id || !S.segments?.includes(seg) || inspector.getAttribute('aria-hidden') === 'true') return;
       inspector.style.display = 'block';
       inspector.classList.add('show');
     });
@@ -2628,7 +2643,9 @@
   });
   $('inspPlay').addEventListener('click', () => {
     if (S.selectedSegId == null) return;
-    playSegmentSolo(S.segments[S.selectedSegId]);
+    playSegmentSolo(S.segments[S.selectedSegId]).catch(() => {
+      toastMsg('試聴を開始できませんでした。もう一度タップしてください。', 3000, true);
+    });
   });
   document.querySelectorAll('#inspector .rowBtns button').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2685,28 +2702,28 @@
     // One undo entry per slider drag: the snapshot is taken at the first
     // input event and committed when the drag ends.
     const range = $('formantRange');
-    let pendingSnapshot = null, lastPushed = null, lastPushedAt = 0;
     range.addEventListener('input', () => {
       if (S.selectedSegId == null) return;
       const seg = S.segments.find(s => s.id === S.selectedSegId);
       if (!seg) return;
-      if (!pendingSnapshot) pendingSnapshot = rememberBeforeEdit();
+      if (!S.formantHistory.pendingSnapshot) S.formantHistory.pendingSnapshot = rememberBeforeEdit();
       seg.formantSemitones = Math.max(-PE.MAX_FORMANT_ST, Math.min(PE.MAX_FORMANT_ST, parseFloat(range.value) || 0));
       $('formantValue').textContent = formantLabel(seg.formantSemitones);
       S.previewSegId = seg.id;
       scheduleResynth(seg.id);
     });
     range.addEventListener('change', () => {
+      const {pendingSnapshot, lastPushed, lastPushedAt} = S.formantHistory;
       if (pendingSnapshot) {
         const before = pendingSnapshot.segments.find(s => s.id === S.selectedSegId);
         const seg = S.segments.find(s => s.id === S.selectedSegId);
         const changed = !before || !seg || (before.formantSemitones || 0) !== (seg.formantSemitones || 0);
         // Keyboard steps arrive as a burst of change events; keep them as one
         // undo entry as long as nothing else was pushed in between.
-        const continuing = lastPushed && S.undoStack[S.undoStack.length - 1] === lastPushed && Date.now() - lastPushedAt < 1000;
-        if (changed && !continuing) { pushUndoSnapshot(pendingSnapshot); lastPushed = pendingSnapshot; }
-        if (changed) lastPushedAt = Date.now();
-        pendingSnapshot = null;
+        const continuing = lastPushed && lastPushed.selectedSegId === S.selectedSegId && S.undoStack[S.undoStack.length - 1] === lastPushed && Date.now() - lastPushedAt < 1000;
+        if (changed && !continuing) { pushUndoSnapshot(pendingSnapshot); S.formantHistory.lastPushed = pendingSnapshot; }
+        if (changed) S.formantHistory.lastPushedAt = Date.now();
+        S.formantHistory.pendingSnapshot = null;
       }
       render();
     });
@@ -2747,6 +2764,7 @@
   // ============================================================
   function scheduleResynth(segId) {
     S.editRevision++;
+    if (pendingExportFile) resetExportAction($('exportBtn'));
     if (segId != null && !S.pendingFullResynth) S.pendingResynthSet.add(segId);
     else S.pendingFullResynth = true;
     clearTimeout(S.resynthTimer);
@@ -2759,6 +2777,7 @@
     S.resynthBusy = true;
     const audioSessionId = S.audioSessionId;
     const renderingRevision = S.editRevision;
+    const playbackGeneration = S.playbackGeneration;
     const wasPlaying = S.playing;
     // Keep the current source playing while the replacement audio is rendered.
     // Its old AudioBuffer remains valid until the completed render is ready.
@@ -2782,23 +2801,12 @@
       // Keep rendered PCM authoritative; WebAudio AudioBuffer is a second
       // full-size PCM copy, so materialize it lazily on iPhone/mobile.
       S.audioRevision = Math.max(S.audioRevision, renderingRevision);
+      // A live source owns its AudioBuffer; invalidate only the reusable cache.
+      S.editedBuffer = null;
+      if (renderingRevision !== S.editRevision) return;
       if (wasPlaying) {
-        if (!document.hidden && S.playing) {
-          // Prepare the replacement while the old source continues. Keep the
-          // old AudioBuffer installed until this completes so tick() keeps
-          // the active source alive.
-          await rebuildEditedBuffer();
-          if (audioSessionId === S.audioSessionId && !document.hidden && S.playing) {
-            const resumeAt = getPlayheadTime();
-            stopPlayback(true);
-            S.playStartOffsetSec = resumeAt;
-            startPlayback(true);
-          }
-        } else {
-          S.editedBuffer = null;
-        }
+        await refreshPlayingBuffer(audioSessionId, playbackGeneration, renderingRevision);
       } else {
-        S.editedBuffer = null;
         if (!document.hidden && S.previewSegId != null && S.autoPreviewEnabled) {
           const previewGeneration = S.soloPreviewGeneration;
           const previewSegId = S.previewSegId;
@@ -3009,72 +3017,146 @@
   }
 
   function seekTo(t) {
-    const dur = S.editedBuffer ? S.editedBuffer.duration :
-      (S.editedChannels && S.editedChannels[0] ? S.editedChannels[0].length / S.sr : 0);
+    const channels = S.editedChannels || S.origChannels;
+    const dur = S.editedBuffer?.duration || (channels ? channels[0].length / S.sr : 0);
     t = Math.max(0, Math.min(dur, t));
     const wasPlaying = S.playing;
-    if (wasPlaying) stopPlayback(true);
+    if (wasPlaying) stopPlayback();
     else S.playbackGeneration = (S.playbackGeneration || 0) + 1;
     S.playStartOffsetSec = t;
-    if (wasPlaying) startPlayback();
+    if (wasPlaying) startPlayback().catch(reportPlaybackError);
     render();
   }
 
-  async function startPlayback(skipFlush = false) {
-    if (!S.origChannels) return;
+  // Do not stop/re-unlock for a pitch edit. While the last crossfade is
+  // running, coalesce updates instead of cutting its outgoing source short
+  // or allocating a third full-song AudioBuffer.
+  async function refreshPlayingBuffer(session, generation, revision) {
+    const current = () => S.playing && S.playSource && !document.hidden &&
+      session === S.audioSessionId && generation === S.playbackGeneration && revision === S.editRevision;
+    if (!current()) return;
+    if (S.fadingPlayback) {
+      S.fadingPlayback.afterFade = () => refreshPlayingBuffer(session, generation, revision).catch(err => {
+        if (!current()) return;
+        console.error(err);
+        toastMsg('再合成でエラーが発生しました', 3000, true);
+      });
+      return;
+    }
+    await rebuildEditedBuffer();
+    if (current() && S.editedBuffer) startPlaybackSource(true);
+  }
+
+  function releasePlaybackSource(src, gain, stop) {
+    src.onended = null;
+    if (stop) { try { src.stop(); } catch (e) {} }
+    try { src.disconnect(); } catch (e) {}
+    try { gain.disconnect(); } catch (e) {}
+  }
+
+  function startPlaybackSource(swap) {
+    const ac = S.audioCtx;
+    const old = S.playSource, oldGain = S.playGain;
+    const buffer = S.editedBuffer;
+    // Schedule both legs on one sample-aligned timeline. Leave ~8 ms for
+    // graph changes and never reset the transport clock during a handoff.
+    const fade = 0.012;
+    const when = (Math.round(ac.currentTime * ac.sampleRate) + Math.ceil(ac.sampleRate * 0.008)) / ac.sampleRate;
+    const offset = swap ? S.playStartOffsetSec + (when - S.playStartCtxTime) :
+      (S.playStartOffsetSec >= buffer.duration ? 0 : Math.max(0, S.playStartOffsetSec));
+    // A pending ended event must not replay the last millisecond of a song.
+    if (swap && offset + fade >= buffer.duration) return;
+    const src = ac.createBufferSource(), gain = ac.createGain();
+    src.buffer = buffer;
+    src.connect(gain);
+    gain.connect(ac.destination);
+    src.onended = () => {
+      releasePlaybackSource(src, gain, false);
+      if (S.fadingPlayback?.src === src) {
+        const next = S.fadingPlayback.afterFade;
+        S.fadingPlayback = null;
+        if (next) next();
+      } else if (S.playSource === src) {
+        S.playSource = S.playGain = null;
+        S.playing = false;
+        S.playStartOffsetSec = 0;
+        stopPlayback();
+      }
+    };
+    try {
+      if (swap) {
+        gain.gain.setValueAtTime(0, when);
+        gain.gain.linearRampToValueAtTime(1, when + fade);
+      }
+      src.start(when, offset);
+    } catch (err) {
+      releasePlaybackSource(src, gain, true);
+      throw err;
+    }
+    if (swap) {
+      // Equal-gain fades preserve level where the two renders are identical.
+      oldGain.gain.setValueAtTime(1, when);
+      oldGain.gain.linearRampToValueAtTime(0, when + fade);
+      S.fadingPlayback = {src: old, gain: oldGain};
+      try { old.stop(when + fade); } catch (e) {
+        releasePlaybackSource(old, oldGain, false);
+        S.fadingPlayback = null;
+      }
+    } else {
+      S.playStartOffsetSec = offset;
+      S.playStartCtxTime = when;
+    }
+    S.playSource = src;
+    S.playGain = gain;
+  }
+
+  async function startPlayback() {
+    if (!S.origChannels || S.playing) return;
     const generation = S.playbackGeneration = (S.playbackGeneration || 0) + 1;
     const audioSessionId = S.audioSessionId;
     stopReference();
-    await unlockAudio();
-    if (document.hidden || generation !== S.playbackGeneration || audioSessionId !== S.audioSessionId) return;
+    const stale = () => document.hidden || generation !== S.playbackGeneration || audioSessionId !== S.audioSessionId;
+    try { await unlockAudio(); } catch (err) {
+      if (!stale()) throw err;
+      return;
+    }
+    if (stale()) return;
 
     // On slower iPhones the user can hit Play before the debounce/Worker has
     // committed the latest pitch edit. Always catch audio up to the UI first.
-    if (!skipFlush && (
-      S.audioRevision < S.editRevision ||
-      S.resynthBusy || S.pendingFullResynth ||
-      S.pendingResynthSet.size > 0 || S.resynthQueued
-    )) {
+    if (S.audioRevision < S.editRevision || S.resynthBusy || S.pendingFullResynth ||
+        S.pendingResynthSet.size > 0 || S.resynthQueued) {
       toastMsg('補正を音声へ反映中…', 1200);
       await flushResynth();
-      if (document.hidden || generation !== S.playbackGeneration || audioSessionId !== S.audioSessionId) return;
+      if (stale()) return;
     }
     if (!S.editedBuffer) await rebuildEditedBuffer();
-    if (document.hidden || generation !== S.playbackGeneration || audioSessionId !== S.audioSessionId) return;
+    if (stale()) return;
     if (!S.editedBuffer) return;
 
-    const src = S.audioCtx.createBufferSource();
-    src.buffer = S.editedBuffer;
-    src.connect(S.audioCtx.destination);
-    const offset = Math.min(S.playStartOffsetSec, S.editedBuffer.duration - 0.001);
-    src.start(0, Math.max(0, offset));
-    src.onended = () => { if (S.playSource === src) { S.playing = false; $('playBtn').innerHTML = '▶<span class="toolLabel">再生</span>'; } };
-    S.playSource = src;
-    S.playStartCtxTime = S.audioCtx.currentTime;
+    startPlaybackSource(false);
     S.playing = true;
     $('playBtn').innerHTML = '⏸<span class="toolLabel">停止</span>';
     requestAnimationFrame(tick);
   }
-  function stopPlayback(keepOffset) {
+  function stopPlayback() {
     S.playbackGeneration = (S.playbackGeneration || 0) + 1;
-    if (S.playSource) {
-      try { S.playSource.onended = null; S.playSource.stop(); } catch (e) {}
-      S.playSource = null;
-    }
-    if (S.playing && !keepOffset) S.playStartOffsetSec = getPlayheadTime();
-    else if (S.playing) S.playStartOffsetSec = getPlayheadTime();
+    if (S.playing) S.playStartOffsetSec = getPlayheadTime();
+    const fading = S.fadingPlayback;
+    S.fadingPlayback = null;
+    if (fading) releasePlaybackSource(fading.src, fading.gain, true);
+    if (S.playSource) releasePlaybackSource(S.playSource, S.playGain, true);
+    S.playSource = S.playGain = null;
     S.playing = false;
     $('playBtn').innerHTML = '▶<span class="toolLabel">再生</span>';
   }
-  $('playBtn').addEventListener('click', async () => {
+  function reportPlaybackError(err) {
+    console.error(err);
+    toastMsg('音声再生を開始できませんでした。もう一度タップしてください。', 3500, true);
+  }
+  $('playBtn').addEventListener('click', () => {
     if (S.playing) stopPlayback();
-    else {
-      try { await startPlayback(); }
-      catch (err) {
-        console.error(err);
-        toastMsg('Safariで音声再生を開始できませんでした。もう一度タップしてください。', 3500, true);
-      }
-    }
+    else startPlayback().catch(reportPlaybackError);
   });
 
   // ============================================================
@@ -3082,6 +3164,7 @@
   // ============================================================
   let pendingExportFile = null;
   let pendingExportAction = null;
+  let sharingExportFile = null;
 
   function setExportAction(btn, action) {
     pendingExportAction = action;
@@ -3095,6 +3178,7 @@
   function resetExportAction(btn) {
     pendingExportFile = null;
     pendingExportAction = null;
+    sharingExportFile = null;
     delete btn.dataset.exportAction;
     btn.innerHTML = '⬇<span class="toolLabel">書き出し</span>';
     btn.title = '24-bit WAVで書き出し';
@@ -3125,43 +3209,40 @@
 
   $('exportBtn').addEventListener('click', async () => {
     const btn = $('exportBtn');
-    if (pendingExportFile) {
-      try {
-        if (pendingExportAction === 'share') {
-          try {
-            const result = navigator.share({ files: [pendingExportFile], title: pendingExportFile.name });
-            if (!result || typeof result.then !== 'function') throw new Error('Web Share did not start');
-            // Keep the toolbar available while iOS presents the share sheet.
-            // If the user dismisses it with a transient share error, they can
-            // immediately use the offered Save action without an extra wait.
-            btn.disabled = false;
-            await result;
-            resetExportAction(btn);
-            toastMsg('共有を終了しました');
-          } catch (shareErr) {
-            if (shareErr && shareErr.name === 'AbortError') {
-              resetExportAction(btn);
-              toastMsg('共有をキャンセルしました');
-            } else {
-              console.warn('Native share could not start; offering a fresh-gesture download', shareErr);
-              setExportAction(btn, 'download');
-              toastMsg('共有を開始できませんでした。もう一度タップして端末に保存してください。', 5000, true);
-            }
-          }
-        } else {
-          btn.disabled = true;
-          downloadBlob(pendingExportFile, pendingExportFile.name);
+    const file = pendingExportFile;
+    if (file) {
+      if (sharingExportFile === file) return; // A share sheet is already open.
+      if (pendingExportAction === 'share') {
+        sharingExportFile = file;
+        try {
+          const result = navigator.share({ files: [file], title: file.name });
+          if (!result || typeof result.then !== 'function') throw new Error('Web Share did not start');
+          await result;
+          if (pendingExportFile !== file) return;
+          resetExportAction(btn);
+          toastMsg('共有を終了しました');
+        } catch (err) {
+          if (pendingExportFile !== file) return;
+          // Cancel/failure must not trigger a download without another tap.
+          setExportAction(btn, 'download');
+          if (err?.name === 'AbortError') toastMsg('共有をキャンセルしました。タップでWAVを保存できます。');
+          else toastMsg('共有を開始できませんでした。もう一度タップして端末に保存してください。', 5000, true);
+        } finally {
+          if (sharingExportFile === file) sharingExportFile = null;
+        }
+      } else {
+        try {
+          downloadBlob(file, file.name);
           resetExportAction(btn);
           toastMsg('書き出しました');
+        } catch (err) {
+          toastMsg('書き出しに失敗しました', 3500, true);
         }
-      } catch (err) {
-        console.error(err);
-        toastMsg('書き出しに失敗しました', 3500, true);
-      } finally {
-        btn.disabled = false;
       }
       return;
     }
+    const {audioSessionId, editRevision} = S;
+    const currentExport = () => audioSessionId === S.audioSessionId && editRevision === S.editRevision;
     btn.disabled = true;
     const previousMarkup = btn.innerHTML;
     const previousTitle = btn.title;
@@ -3169,13 +3250,18 @@
     btn.innerHTML = '…<span class="toolLabel">準備中</span>';
     try {
       await flushResynth();
+      if (!currentExport()) return;
+      if (S.audioRevision < S.editRevision) throw new Error('補正を音声へ反映できませんでした');
       const exportT0 = performance.now();
       const exportChannels = S.editedChannels || S.origChannels;
       const blob = await PE.encodeWavChunked(exportChannels, S.sr, { framesPerChunk: IS_IOS ? 16384 : 32768 });
+      if (!currentExport()) return;
       console.info(`[PitchEditor] WAV encode ${(performance.now() - exportT0).toFixed(0)} ms, ${(blob.size / 1048576).toFixed(1)} MB`);
       const outName = exportFilename(S.fileBaseName);
       const outFile = new File([blob], outName, { type: 'audio/wav' });
-      const canShareFile = !!(navigator.share && navigator.canShare && navigator.canShare({ files: [outFile] }));
+      let canShareFile = false;
+      try { canShareFile = !!(navigator.share && navigator.canShare?.({ files: [outFile] })); }
+      catch (err) { /* Some mobile browsers reject the file type. Offer Save instead. */ }
 
       // Encoding may outlast Safari's transient activation. Ask for a fresh
       // tap after encoding so both the share sheet and download start reliably.
@@ -3210,11 +3296,14 @@
         toastMsg('書き出しました');
       }
     } catch (err) {
-      console.error(err);
-      toastMsg('書き出しに失敗しました', 3500, true);
+      if (currentExport()) {
+        console.error(err);
+        toastMsg('書き出しに失敗しました', 3500, true);
+      }
     } finally {
-      btn.disabled = false;
-      if (!pendingExportFile) {
+      if (audioSessionId === S.audioSessionId) btn.disabled = false;
+      if (audioSessionId === S.audioSessionId && !pendingExportFile) {
+        if (editRevision !== S.editRevision) toastMsg('編集中に音声が変わりました。もう一度書き出してください。');
         btn.innerHTML = previousMarkup;
         btn.title = previousTitle;
         if (previousAriaLabel === null) btn.removeAttribute('aria-label');
