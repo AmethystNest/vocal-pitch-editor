@@ -1,4 +1,4 @@
-const CACHE='vocal-pitch-editor-v69-mobile-reliability';
+const CACHE='vocal-pitch-editor-v70-thumb-editor';
 const SHELL=['./','./index.html','./manifest.webmanifest','./src/engine.js','./src/app.js','./src/worker.js','./icon-180.png','./icon-192.png','./icon-512.png'];
 const shellURLs = new Set(SHELL.map(path => new URL(path, self.registration.scope).href));
 

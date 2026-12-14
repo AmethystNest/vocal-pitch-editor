@@ -362,41 +362,43 @@ def main():
             assert metrics['documentWidth']<=metrics['width'], f'horizontal overflow on mobile: {metrics}'
             assert metrics['touchPoints']>0 or browser_name=='webkit', f'touch input unavailable: {metrics}'
             assert metrics['essentialButtonsVisible'], f'essential mobile controls are not visible: {metrics}'
+            # Replaces the old scroll-chevron requirement. A clipped, offscreen,
+            # overlapping or undersized thumb control is not an acceptable pass.
+            def check_targets(selector):
+                # A translated frame can round a 44px box to 43.99994.
+                # Measure the settled geometry without relaxing the minimum.
+                page.evaluate('''() => Promise.all(document.getAnimations()
+                    .filter(a=>a.animationName==='lift').map(a=>a.finished.catch(()=>{})))''')
+                failures=page.locator(selector).evaluate_all("""els => els.flatMap(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width>=44 && r.height>=44 && r.left>=0 && r.right<=innerWidth
+                        ? [] : [{id:el.id || el.textContent, width:r.width, height:r.height, left:r.left}];
+                })""")
+                assert not failures, f'undersized or clipped controls: {failures}'
+            def check_deck():
+                check_targets('#topbar button, #bottomBar button')
+                assert page.evaluate("""() => {
+                    const bars = ['topbar','bottomBar'].map(id => document.getElementById(id));
+                    const [head,dock] = bars.map(el => el.getBoundingClientRect());
+                    const roll = document.getElementById('rollCanvas').getBoundingClientRect();
+                    const keys = ['playBtn','inspPlay','modeNoteBtn','modeLineBtn','splitBtn','viewBtn'];
+                    const rects = keys.map(id => document.getElementById(id).getBoundingClientRect());
+                    return bars.every(el => el.scrollWidth <= el.clientWidth)
+                        && head.top>=0 && head.bottom<=roll.top && roll.bottom<=dock.top+1 && dock.bottom<=innerHeight
+                        && rects.every((r,i) => r.top>=dock.top && r.bottom<=dock.bottom
+                            && (!i || r.left >= rects[i-1].right));
+                }"""), 'header or thumb dock scrolls, overlaps, or obscures the roll'
+            check_deck()
+            page.locator('#viewBtn').tap()
+            page.wait_for_selector('#viewPanel[open]')
+            check_targets('#viewPanel button:not([hidden])')
             full=page.locator('#fullscreenBtn')
             if browser_name=='mobile-android':
                 assert full.is_visible() and full.locator('.toolLabel').count()==1, 'Android fullscreen button missing its label'
             else:
-                assert full.is_hidden(), 'unavailable fullscreen button takes toolbar space on iOS'
-            toolbar_targets=page.locator('#topbar button:not([hidden])').evaluate_all("els => els.map(el => ({id:el.id || el.getAttribute('aria-label'),width:el.getBoundingClientRect().width,height:el.getBoundingClientRect().height}))")
-            undersized_toolbar=[target for target in toolbar_targets if target['width']<43.5 or target['height']<43.5]
-            assert not undersized_toolbar, f'mobile toolbar has undersized touch targets: {undersized_toolbar}'
-            page.wait_for_function("document.querySelector('#topbar').classList.contains('has-overflow-right')",timeout=3000)
-            cues=page.locator('#topbar').evaluate("""el => ({
-                left:getComputedStyle(el,'::before').content,
-                right:getComputedStyle(el,'::after').content,
-                leftOpacity:getComputedStyle(el,'::before').opacity,
-                rightOpacity:getComputedStyle(el,'::after').opacity
-            })""")
-            page.wait_for_function("parseFloat(getComputedStyle(document.querySelector('#topbar'),'::after').opacity) > 0.9",timeout=3000)
-            cues=page.locator('#topbar').evaluate("""el => ({
-                left:getComputedStyle(el,'::before').content,
-                right:getComputedStyle(el,'::after').content,
-                leftOpacity:getComputedStyle(el,'::before').opacity,
-                rightOpacity:getComputedStyle(el,'::after').opacity
-            })""")
-            assert cues['right']=='"›"' and float(cues['rightOpacity'])>0.9 and float(cues['leftOpacity'])<0.1, f'right scroll cue is not visible: {cues}'
-            page.locator('#topbar').evaluate("el => { el.scrollLeft=el.scrollWidth; el.dispatchEvent(new Event('scroll')); }")
-            page.wait_for_function("document.querySelector('#topbar').classList.contains('has-overflow-left') && !document.querySelector('#topbar').classList.contains('has-overflow-right')",timeout=3000)
-            page.wait_for_function("parseFloat(getComputedStyle(document.querySelector('#topbar'),'::before').opacity) > 0.9 && parseFloat(getComputedStyle(document.querySelector('#topbar'),'::after').opacity) < 0.1",timeout=3000)
-            cues=page.locator('#topbar').evaluate("""el => ({
-                left:getComputedStyle(el,'::before').content,
-                right:getComputedStyle(el,'::after').content,
-                leftOpacity:getComputedStyle(el,'::before').opacity,
-                rightOpacity:getComputedStyle(el,'::after').opacity
-            })""")
-            assert cues['left']=='"‹"' and float(cues['leftOpacity'])>0.9 and float(cues['rightOpacity'])<0.1, f'left scroll cue is not visible: {cues}'
-            page.locator('#topbar').evaluate("el => { el.scrollLeft=0; el.dispatchEvent(new Event('scroll')); }")
-            page.wait_for_function("!document.querySelector('#topbar').classList.contains('has-overflow-left') && document.querySelector('#topbar').classList.contains('has-overflow-right')",timeout=3000)
+                assert full.is_hidden(), 'unavailable fullscreen button takes display-panel space on iOS'
+            page.locator('#viewPanel [data-close]').tap()
+            page.wait_for_function("document.querySelector('#viewBtn').getAttribute('aria-expanded')==='false'")
             if browser_name=='mobile-mini':
                 page.emulate_media(reduced_motion='reduce')
                 motion=page.evaluate("""() => ({
@@ -406,7 +408,7 @@ def main():
                 assert motion=={'spinner':'none','inspector':'none'}, f'reduced-motion preference was not respected: {motion}'
                 page.emulate_media(reduced_motion='no-preference')
             assert page.locator('#backBtn').is_enabled() and page.locator('#backBtn').get_attribute('aria-label')=='ボーカル音源を選択', 'initial audio picker is not clearly accessible'
-            unavailable_controls=page.locator('#topbar button:not(#backBtn)').evaluate_all("els => els.filter(el => el.getAttribute('tabindex') !== '-1').map(el => el.id)")
+            unavailable_controls=page.locator('#topbar button:not(#backBtn), #bottomBar button').evaluate_all("els => els.filter(el => el.getAttribute('tabindex') !== '-1').map(el => el.id)")
             assert not unavailable_controls, f'editor-only controls remain in initial keyboard/VoiceOver order: {unavailable_controls}'
             assert page.locator('#emptyUploadBtn').get_attribute('aria-label')=='ボーカル音源を選択', 'empty-state picker has no descriptive accessible name'
             page.evaluate('document.activeElement.blur()')
@@ -415,7 +417,7 @@ def main():
             page.keyboard.press('Tab')
             assert page.evaluate('document.activeElement.id')=='emptyUploadBtn', 'empty-state file picker is not the next keyboard action'
             assert page.locator('#rollCanvas').get_attribute('tabindex')=='-1', 'empty pitch canvas is reachable before a track is loaded'
-            unnamed_buttons=page.locator('#topbar button:not([aria-label])').evaluate_all("els => els.filter(el => !(el.getAttribute('title') || el.querySelector('.toolLabel')?.textContent?.trim())).map(el => el.id)")
+            unnamed_buttons=page.locator('#topbar button:not([aria-label]), #bottomBar button:not([aria-label])').evaluate_all("els => els.filter(el => !(el.getAttribute('title') || el.querySelector('.toolLabel')?.textContent?.trim())).map(el => el.id)")
             assert not unnamed_buttons, f'mobile toolbar has unnamed buttons: {unnamed_buttons}'
             assert page.locator('#interactionGuide').get_attribute('aria-live')=='polite', 'interaction guide is not announced'
             assert page.locator('#rollCanvas').get_attribute('tabindex')=='-1', 'empty pitch canvas should not be in the keyboard focus order'
@@ -483,7 +485,12 @@ def main():
                 assert compressed_state['uploadVisible'] and compressed_state['loading']=='none' and compressed_state['exportDisabled'], f'long compressed audio rejection left a stale editor session: {compressed_file.suffix} {compressed_state}'
                 assert len(console_errors)==1 and 'decodeAudioFile' in console_errors[0], f'long compressed audio rejection was not reported: {compressed_file.suffix} {console_errors}'
                 console_errors.clear()
-        page.locator('#fileInput').set_input_files(str(audio_file))
+        if browser_name in mobile_modes:
+            with page.expect_file_chooser(timeout=6000) as chooser:
+                page.locator('#emptyUploadBtn').tap()
+            chooser.value.set_files(str(audio_file))
+        else:
+            page.locator('#fileInput').set_input_files(str(audio_file))
         try:
             page.wait_for_function("document.querySelector('#exportBtn').disabled === false",timeout=45000)
         except PlaywrightTimeoutError:
@@ -499,6 +506,10 @@ def main():
             )
         assert audio_file.name in page.locator('#fileNameLabel').inner_text()
         if browser_name in mobile_modes:
+            check_deck()
+            page.locator('#toolsBtn').tap()
+            check_targets('#toolsPanel button')
+            page.locator('#toolsPanel [data-close]').tap()
             assert page.locator('#modeLineBtn').get_attribute('tabindex') is None, 'editor controls did not return to the VoiceOver/keyboard order after analysis'
             assert page.locator('#backBtn').is_enabled(), 'audio picker became unavailable after analysis'
             assert page.locator('#rollCanvas').get_attribute('tabindex')=='0', 'analyzed pitch canvas is not keyboard reachable'
@@ -536,7 +547,10 @@ def main():
                 assert len(console_errors)==1 and 'loadReference' in console_errors[0], f'long compressed reference rejection was not reported: {console_errors}'
                 console_errors.clear()
             reference_file=audio_file if browser_name in ('mobile-mp3','mobile-m4a','mobile-aac') else wav
-            page.locator('#refFileInput').set_input_files(str(reference_file))
+            page.locator('#toolsBtn').tap()
+            with page.expect_file_chooser(timeout=6000) as chooser:
+                page.locator('#refBtn').tap()
+            chooser.value.set_files(str(reference_file))
             page.wait_for_function("document.querySelector('#refPlayBtn').disabled === false",timeout=30000)
             assert not errors, f'JS errors after reference analysis: {errors}'
             if browser_name not in ('mobile-mp3','mobile-m4a','mobile-aac'):
@@ -616,9 +630,17 @@ def main():
             assert canvas_box and canvas_box['width']>0 and canvas_box['height']>0
             canvas.tap(position={'x':canvas_box['width']/2,'y':canvas_box['height']/2})
             page.wait_for_function("document.querySelector('#inspector').classList.contains('show')",timeout=5000)
-            mobile_targets=page.locator('#inspector .closeX, #inspector .scaleRow select, #inspector .inspActionBtn, #inspector .strengthPreset, #inspector .strengthRange, #inspector .rowBtns button, #inspector .resetBtn, #inspector .playSegBtn').evaluate_all("els => els.map(el => ({id:el.id || el.className, height:el.getBoundingClientRect().height, width:el.getBoundingClientRect().width}))")
-            too_small=[target for target in mobile_targets if target['height']<43.5 or target['width']<43.5]
-            assert not too_small, f'mobile pitch inspector has undersized touch targets: {too_small}'
+            check_deck()
+            check_targets('#inspector .head button, #inspector .quick button, #inspector .rowBtns button')
+            assert page.locator('#inspPlay').is_enabled(), 'selected note does not enable Solo'
+            page.locator('#inspMore').tap()
+            check_targets('#inspDetails button, #inspDetails select, #inspDetails input')
+            page.locator('#inspMore').tap()
+            assert page.evaluate("""() => {
+                const panel=document.querySelector('#inspector').getBoundingClientRect();
+                const roll=document.querySelector('#rollCanvas').getBoundingClientRect();
+                return roll.bottom<=panel.top+1 && panel.bottom<=document.querySelector('#bottomBar').getBoundingClientRect().top+1;
+            }"""), 'the compact editor hides the pitch roll or transport'
             if browser_name=='mobile-mini':
                 fine_layout=page.locator('#inspector .rowBtns button').evaluate_all("els => ({rows:new Set(els.map(el => Math.round(el.getBoundingClientRect().top))).size, widths:els.map(el => el.getBoundingClientRect().width)})")
                 assert fine_layout['rows']==2 and min(fine_layout['widths'])>=44, f'320px pitch fine controls do not use two usable rows: {fine_layout}'
@@ -646,6 +668,7 @@ def main():
                     const r=document.getElementById(id).getBoundingClientRect();
                     return r.left>=44 && r.right<=innerWidth-32;
                 })"""), 'landscape controls crossed synthetic safe-area boundaries'
+            check_deck()
             landscape_metrics=page.evaluate("() => ({width:innerWidth,height:innerHeight,documentWidth:document.documentElement.scrollWidth})")
             assert landscape_metrics['documentWidth']<=landscape_metrics['width'], f'horizontal overflow after mobile rotation: {landscape_metrics}'
             landscape_inspector=page.locator('#inspector').bounding_box()
@@ -821,6 +844,7 @@ def main():
             # still open and the prior song's export prepared.
             canvas.tap(position={'x':canvas_box['width']*.4,'y':canvas_box['height']/2})
             page.wait_for_selector('#inspector.show',timeout=3000)
+            page.locator('#inspMore').tap()
             page.locator('#formantRange').evaluate("r=>{r.value='2';r.dispatchEvent(new Event('input'))}")
             page.locator('#splitBtn').tap()
             prepare_mobile_download(page)
@@ -838,6 +862,7 @@ def main():
             canvas.focus();canvas.press('ArrowRight')
             page.wait_for_selector('#inspector.show',timeout=3000)
             new_note=page.locator('#inspNote').text_content()
+            page.locator('#inspMore').tap()
             page.locator('#formantRange').evaluate("r=>{r.value='1';r.dispatchEvent(new Event('input'));r.dispatchEvent(new Event('change'))}")
             page.locator('#undoBtn').tap()
             assert page.locator('#inspNote').text_content()==new_note=='E4', 'formant Undo restored notes from the previous song'
@@ -967,6 +992,50 @@ def main():
         assert not errors, f'JS errors after export: {errors}'
         assert not console_errors, f'Console errors after export: {console_errors}'
         if browser_name=='mobile-mini':
+            # Tapping the last note in landscape reveals a card at the finger
+            # location. A compatibility click must NOT adjust it by ten cents.
+            page.set_viewport_size({'width':568,'height':320})
+            edge=Path(temp)/'edge.wav'
+            tone_sequence(edge,seconds=7.2,frequencies=(330,440,220))
+            with page.expect_file_chooser(timeout=6000) as chooser:
+                page.locator('#backBtn').tap()
+            chooser.value.set_files(str(edge))
+            page.wait_for_function("document.querySelector('#fileNameLabel').textContent==='edge.wav' && !document.querySelector('#exportBtn').disabled",timeout=15000)
+            canvas.tap(position={'x':455,'y':155})
+            page.wait_for_selector('#inspector.show')
+            assert page.locator('#a11yStatus').text_content().startswith('ノート 3 / 3、'), 'did not select the final note'
+            assert page.locator('#undoBtn').is_disabled() and page.locator('#inspOffset').text_content()=='0¢', 'a selection tap leaked into a new inspector control'
+            assert page.evaluate("""() => {
+                const c=document.querySelector('#rollCanvas'),ctx=c.getContext('2d');
+                const px=ctx.getImageData(0,0,c.width,c.height).data;
+                // The selected note has a bright border. Exclude the ruler.
+                for (let i=c.width*64*4; i<px.length; i+=4) {
+                    if (px[i]>245 && px[i+1]>245 && px[i+2]>245) return true;
+                }
+                return false;
+            }"""), 'landscape card pushed the selected note outside the roll'
+            page.locator('#inspector [data-d="100"]').tap()
+            assert page.locator('#inspOffset').text_content()=='+100¢', 'semitone touch control failed'
+            page.locator('#undoBtn').tap()
+            page.locator('#redoBtn').tap()
+            assert page.locator('#inspOffset').text_content()=='+100¢', 'semitone redo failed'
+            page.locator('#undoBtn').tap()
+            # Split must disarm when Line is chosen. Dragging on a detected
+            # pitch must create an editable stroke, not just pan the surface.
+            page.locator('#splitBtn').tap()
+            page.locator('#modeLineBtn').tap()
+            assert page.locator('#splitBtn').get_attribute('aria-pressed')=='false'
+            page.locator('#viewBtn').tap()
+            page.locator('#fitAllBtn').tap()
+            page.locator('#viewPanel [data-close]').tap()
+            box=canvas.bounding_box()
+            x,y=box['x']+100,box['y']+26 + (box['height']-26)*8.5/19
+            for kind,points in [('touchStart',[{'x':x,'y':y}]),('touchMove',[{'x':x+30,'y':y-18}]),('touchEnd',[])]:
+                cdp.send('Input.dispatchTouchEvent',{'type':kind,'touchPoints':points})
+            assert page.locator('#undoBtn').is_enabled(), 'a line stroke was misinterpreted as a pan'
+            page.locator('#undoBtn').tap()
+            page.locator('#modeNoteBtn').tap()
+            assert not errors and not console_errors, f'compact editing errors: {errors}; {console_errors}'
             # Replacing an active session with a WAV rejected by the iPhone
             # preflight must discard stale metadata and leave a recovery path.
             decode_calls_before_failure=page.evaluate('window.__testDecodeAudioCalls')

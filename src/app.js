@@ -120,7 +120,6 @@
   const $ = (id) => document.getElementById(id);
   const loadingScreen = $('loadingScreen'), editorScreen = $('editorScreen');
   const loadingStatus = $('loadingStatus');
-  const topbar = $('topbar');
   const fileInput = $('fileInput');
   const refFileInput = $('refFileInput');
   const canvas = $('rollCanvas'), rollWrap = $('rollWrap');
@@ -150,10 +149,10 @@
       guideText.textContent = '分けたいノート上の位置をタップ';
     } else if (S.mode === 'line') {
       guideMode.textContent = 'ライン';
-      guideText.textContent = '白いピッチ線をなぞって細かく補正・2本指で横ズーム';
+      guideText.textContent = '白いピッチ線をなぞって調整';
     } else {
       guideMode.textContent = 'ノート';
-      guideText.textContent = 'タップで詳細 / 上下ドラッグでピッチ移動 / 横スワイプで移動 / 2本指でズーム';
+      guideText.textContent = 'タップで調整・上下で移動';
     }
     const noteMode = $('modeNoteBtn'), lineMode = $('modeLineBtn'), splitButton = $('splitBtn');
     if (noteMode) noteMode.setAttribute('aria-pressed', String(S.mode === 'note' && !S.splitArmed));
@@ -587,15 +586,39 @@
     window.matchMedia('(display-mode: fullscreen)').matches
   ) || window.navigator.standalone === true;
 
-  function updateToolbarScrollCue() {
-    if (!topbar) return;
-    const maxScroll = topbar.scrollWidth - topbar.clientWidth;
-    topbar.classList.toggle('has-overflow-left', topbar.scrollLeft > 1);
-    topbar.classList.toggle('has-overflow-right', topbar.scrollLeft < maxScroll - 1);
+  // Secondary controls are sheets, not a horizontally scrolling toolbar.
+  // Close before a file/fullscreen action, still in the original user gesture.
+  for (const name of ['tools', 'view']) {
+    const trigger = $(name + 'Btn'), panel = $(name + 'Panel');
+    const restore = () => {
+      // The native close event is queued. Don't steal a newer focus move.
+      if (panel.open) return;
+      trigger.setAttribute('aria-expanded', 'false');
+      if (!trigger.disabled && (document.activeElement === document.body || panel.contains(document.activeElement))) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
+    const close = () => {
+      if (panel.close) panel.close();
+      else { panel.removeAttribute('open'); restore(); }
+    };
+    trigger.addEventListener('click', () => {
+      if (name === 'tools') $('sessionName').textContent = $('fileNameLabel').textContent;
+      if (panel.showModal) panel.showModal();
+      else panel.setAttribute('open', '');
+      trigger.setAttribute('aria-expanded', 'true');
+      panel.querySelector('[data-close]').focus({ preventScroll: true });
+    });
+    panel.addEventListener('close', restore);
+    panel.addEventListener('click', (event) => {
+      const btn = event.target.closest('button');
+      if (event.target === panel || btn?.matches('[data-close], #fullscreenBtn') ||
+          (name === 'tools' && btn)) close();
+    }, true);
+    panel.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !panel.showModal) close();
+    });
   }
-  topbar.addEventListener('scroll', updateToolbarScrollCue, { passive: true });
-  window.addEventListener('resize', updateToolbarScrollCue, { passive: true });
-  requestAnimationFrame(updateToolbarScrollCue);
 
   function syncFullscreenButton() {
     const btn = $('fullscreenBtn');
@@ -971,6 +994,9 @@
   }
 
   function setControlsEnabled(enabled) {
+    editorScreen.classList.toggle('is-empty', !enabled);
+    $('toolsBtn').disabled = !enabled;
+    inspPlay.disabled = !enabled || S.selectedSegId == null;
     canvas.tabIndex = enabled ? 0 : -1;
     ['playBtn', 'zoomOutBtn', 'zoomInBtn', 'fitAllBtn', 'splitBtn', 'resetAllBtn', 'autoCorrectBtn', 'exportBtn', 'refBtn'].forEach((id) => {
       $(id).disabled = !enabled;
@@ -980,13 +1006,12 @@
     // succeeds. Hide them from sequential assistive-technology navigation too.
     $('undoBtn').disabled = !enabled || S.undoStack.length === 0;
     $('redoBtn').disabled = !enabled || S.redoStack.length === 0;
-    ['undoBtn', 'redoBtn', 'fullscreenBtn', 'modeNoteBtn', 'modeLineBtn', 'autoPreviewBtn', 'resetAllBtn', 'autoCorrectBtn', 'refBtn', 'refPlayBtn', 'splitBtn', 'applyAllBtn', 'zoomOutBtn', 'zoomInBtn', 'fitAllBtn', 'exportBtn', 'playBtn'].forEach((id) => {
+    ['undoBtn', 'redoBtn', 'toolsBtn', 'viewBtn', 'inspPlay', 'fullscreenBtn', 'modeNoteBtn', 'modeLineBtn', 'autoPreviewBtn', 'resetAllBtn', 'autoCorrectBtn', 'refBtn', 'refPlayBtn', 'splitBtn', 'applyAllBtn', 'zoomOutBtn', 'zoomInBtn', 'fitAllBtn', 'exportBtn', 'playBtn'].forEach((id) => {
       const control = $(id);
       if (!control) return;
       if (!enabled) control.setAttribute('tabindex', '-1');
       else control.removeAttribute('tabindex');
     });
-    requestAnimationFrame(updateToolbarScrollCue);
   }
 
   setControlsEnabled(false);
@@ -997,10 +1022,11 @@
     input.value = '';
     unlockAudio().catch(() => {});
     try {
-      if (typeof input.showPicker === 'function') input.showPicker();
-      else input.click();
+      // Some WebKit builds silently consume activation in showPicker()
+      // without opening a chooser. Keep the click on the original tap.
+      input.click();
     } catch (e) {
-      try { input.click(); }
+      try { input.showPicker(); }
       catch (e2) {
         toastMsg('Safariの「ファイル」から WAV / MP3 / M4A / AAC を選択してください。', 4000, true);
       }
@@ -1137,19 +1163,19 @@
     src.buffer = S.referenceBuffer;
     src.connect(S.audioCtx.destination);
     src.start(0, refT);
-    src.onended = () => { if (S.refSource === src) { S.refSource = null; S.refPlaying = false; $('refPlayBtn').textContent = '🎯▶'; } };
+    src.onended = () => { if (S.refSource === src) { S.refSource = null; S.refPlaying = false; $('refPlayBtn').textContent = '▶ お手本'; } };
     S.refSource = src;
     S.refPlaying = true;
     S.refPlayStartCtxTime = S.audioCtx.currentTime;
     S.refPlayStartRefTime = refT;
-    $('refPlayBtn').textContent = '🎯⏸';
+    $('refPlayBtn').textContent = '⏸ お手本';
     requestAnimationFrame(tick);
   }
   function stopReference() {
     S.referencePlaybackGeneration = (S.referencePlaybackGeneration || 0) + 1;
     if (S.refSource) { try { S.refSource.onended = null; S.refSource.stop(); } catch (e) {} S.refSource = null; }
     S.refPlaying = false;
-    $('refPlayBtn').textContent = '🎯▶';
+    $('refPlayBtn').textContent = '▶ お手本';
   }
   // Generic monotonic-time interpolation, used for both alignment
   // directions (pass the vocal->ref map or the ref->vocal map).
@@ -1280,20 +1306,35 @@
   // ============================================================
   // Canvas sizing
   // ============================================================
+  let previousRollWidth = 0;
   function resizeCanvas() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = rollWrap.clientWidth, h = rollWrap.clientHeight;
     if (!w || !h) return;
+    // Let CSS size the visible canvas synchronously as the card opens
+    // or closes. Only its backing store needs explicit device pixels.
+    const narrower = w < previousRollWidth;
+    previousRollWidth = w;
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
-    canvas.style.width = w + 'px';
-    canvas.style.height = h + 'px';
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
     const rows = S.maxMidi - S.minMidi + 1;
-    S.rowHeight = Math.max(14, (h - S.rulerHeight) / rows);
+    // In short landscape layouts a 14px floor can put the selected
+    // pitch off screen. Hit testing keeps its separate coarse-pointer pad.
+    S.rowHeight = Math.max(4, (h - S.rulerHeight) / rows);
+    if (narrower && inspector.getAttribute('aria-hidden') === 'false') revealSelectedNote();
     render();
   }
   window.addEventListener('resize', resizeCanvas);
+  // The in-flow inspector, guide, and safe-area changes can resize the
+  // drawing surface without a window resize (notably in installed PWAs).
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (canvas.width !== Math.round(rollWrap.clientWidth * dpr) ||
+          canvas.height !== Math.round(rollWrap.clientHeight * dpr)) resizeCanvas();
+    }).observe(rollWrap);
+  }
   resizeCanvas(); // draws the empty-state prompt immediately, before any file is loaded
   updateInteractionGuide();
 
@@ -1302,8 +1343,22 @@
   // ============================================================
   function xForTime(t) { return (t - S.viewStartSec) * S.pxPerSec; }
   function timeForX(x) { return S.viewStartSec + x / S.pxPerSec; }
-  function yForMidi(m) { return S.rulerHeight + (S.maxMidi - m) * S.rowHeight; }
-  function midiForY(y) { return S.maxMidi - (y - S.rulerHeight) / S.rowHeight; }
+  function yForMidi(m) { return S.rulerHeight + (S.maxMidi + .5 - m) * S.rowHeight; }
+  function midiForY(y) { return S.maxMidi + .5 - (y - S.rulerHeight) / S.rowHeight; }
+
+  // Keep a tapped note on screen when a landscape card takes horizontal
+  // space. Do not fight intentional panning, pinching, zoom or a live edit.
+  function revealSelectedNote() {
+    const seg = S.segments?.[S.selectedSegId];
+    if (!seg || S.dragging || S.panning || pinchActive) return;
+    const span = rollWrap.clientWidth / S.pxPerSec;
+    const edge = 8 / S.pxPerSec;
+    if (seg.endTime - seg.startTime <= span - edge * 2) {
+      S.viewStartSec = Math.max(0, seg.endTime - span + edge, Math.min(S.viewStartSec, seg.startTime - edge));
+    } else if (seg.endTime <= S.viewStartSec || seg.startTime >= S.viewStartSec + span) {
+      S.viewStartSec = Math.max(0, seg.startTime - edge);
+    }
+  }
 
   function currentShift(seg) { return seg.shiftSemitones + seg.fineCents / 100; }
   // Total shift (note-level + free-hand line edit) at a specific pitch-track frame index.
@@ -1338,7 +1393,7 @@
   function fitDetectedAllView() {
     const b = detectedBounds();
     if (!b) return;
-    const w = Math.max(320, rollWrap.clientWidth || window.innerWidth || 360);
+    const w = rollWrap.clientWidth || window.innerWidth || 360;
     const span = Math.max(1, b.end - b.start);
     const pad = Math.min(1.0, Math.max(0.25, span * 0.03));
     S.viewStartSec = Math.max(0, b.start - pad);
@@ -1354,7 +1409,7 @@
   function render() {
     const w = rollWrap.clientWidth, h = rollWrap.clientHeight;
     ctx2d.clearRect(0, 0, w, h);
-    ctx2d.fillStyle = '#14161c';
+    ctx2d.fillStyle = '#0b1321';
     ctx2d.fillRect(0, 0, w, h);
     if (!S.pitchTrack) { drawEmptyState(w, h); return; }
 
@@ -1376,48 +1431,57 @@
 
   const BLACK_PC = new Set([1, 3, 6, 8, 10]);
   function drawKeyRows(w, h) {
-    for (let m = S.minMidi; m <= S.maxMidi; m++) {
+    for (let m = Math.floor(S.minMidi); m <= Math.ceil(S.maxMidi); m++) {
       const y = yForMidi(m + 0.5);
       const pc = ((m % 12) + 12) % 12;
-      ctx2d.fillStyle = BLACK_PC.has(pc) ? '#191b22' : '#20232c';
+      ctx2d.fillStyle = BLACK_PC.has(pc) ? '#0e1828' : '#141f31';
       ctx2d.fillRect(0, y, w, S.rowHeight);
       if (pc === 0) {
-        ctx2d.fillStyle = 'rgba(91,140,255,0.06)';
+        ctx2d.fillStyle = 'rgba(99,218,218,.075)';
         ctx2d.fillRect(0, y, w, S.rowHeight);
       }
     }
   }
 
   function drawGridAndRuler(w, h) {
-    // horizontal semitone separators (subtle) + note labels for C notes
+    // Semitone separators; show natural notes when the rows are tall.
     ctx2d.strokeStyle = 'rgba(255,255,255,0.05)';
     ctx2d.lineWidth = 1;
-    for (let m = S.minMidi; m <= S.maxMidi + 1; m++) {
+    for (let m = Math.ceil(S.minMidi); m <= S.maxMidi + 1; m++) {
       const y = yForMidi(m + 0.5) ;
       ctx2d.beginPath(); ctx2d.moveTo(0, y); ctx2d.lineTo(w, y); ctx2d.stroke();
     }
-    ctx2d.fillStyle = '#6b7280';
+    ctx2d.fillStyle = '#8caac3';
     ctx2d.font = '10px -apple-system,sans-serif';
-    for (let m = S.minMidi; m <= S.maxMidi; m++) {
+    for (let m = Math.ceil(S.minMidi); m <= S.maxMidi; m++) {
       const pc = ((m % 12) + 12) % 12;
-      if (pc === 0) {
+      if (pc === 0 || (S.rowHeight >= 24 && !BLACK_PC.has(pc))) {
         const y = yForMidi(m);
-        ctx2d.fillText(PE.midiToNoteName(m), 4, y + 3);
+        if (y >= S.rulerHeight + 6 && y < h - 5) ctx2d.fillText(PE.midiToNoteName(m), 4, y + 3);
       }
     }
 
     // time ruler
-    ctx2d.fillStyle = '#1e212a';
+    ctx2d.fillStyle = '#101c2d';
     ctx2d.fillRect(0, 0, w, S.rulerHeight);
     const step = pickTimeStep(S.pxPerSec);
     const firstMark = Math.floor(S.viewStartSec / step) * step;
+    // Aligned timing divisions under the notes give a stable drag reference.
+    ctx2d.strokeStyle = 'rgba(157,190,232,.09)';
+    ctx2d.beginPath();
+    for (let t = firstMark; t <= S.viewStartSec + w / S.pxPerSec; t += step) {
+      const x = xForTime(t);
+      ctx2d.moveTo(x, S.rulerHeight); ctx2d.lineTo(x, h);
+    }
+    ctx2d.stroke();
     ctx2d.strokeStyle = 'rgba(255,255,255,0.12)';
-    ctx2d.fillStyle = '#9aa0ad';
+    ctx2d.fillStyle = '#acbfd9';
     ctx2d.font = '10px -apple-system,sans-serif';
     for (let t = firstMark; t < S.viewStartSec + w / S.pxPerSec + step; t += step) {
       const x = xForTime(t);
       ctx2d.beginPath(); ctx2d.moveTo(x, S.rulerHeight - 8); ctx2d.lineTo(x, S.rulerHeight); ctx2d.stroke();
-      ctx2d.fillText(formatTime(t, step), x + 3, 14);
+      const stamp = formatTime(t, step);
+      if (x >= 0 && x + 3 + ctx2d.measureText(stamp).width <= w) ctx2d.fillText(stamp, x + 3, 14);
     }
     ctx2d.strokeStyle = 'rgba(255,255,255,0.15)';
     ctx2d.beginPath(); ctx2d.moveTo(0, S.rulerHeight); ctx2d.lineTo(w, S.rulerHeight); ctx2d.stroke();
@@ -1440,10 +1504,10 @@
     return m + ':' + String(Math.floor(sFull)).padStart(2, '0');
   }
 
-  const COLOR_BLOCK = 'rgba(245,164,66,0.28)', COLOR_BLOCK_HOT = 'rgba(255,195,110,0.4)', COLOR_BLOCK_SEL = 'rgba(255,207,138,0.45)';
-  const COLOR_BLOCK_EDGE = 'rgba(245,164,66,0.85)', COLOR_BLOCK_EDGE_HOT = 'rgba(255,195,110,0.95)';
-  const COLOR_SUGGEST = '#5bd4ff';
-  const COLOR_LINE = 'rgba(255,255,255,0.8)', COLOR_LINE_SEL = '#ffffff', COLOR_LINE_PAINT = '#ffe08a';
+  const COLOR_BLOCK = 'rgba(32,196,161,.38)', COLOR_BLOCK_HOT = 'rgba(135,107,252,.61)', COLOR_BLOCK_SEL = 'rgba(160,139,255,.64)';
+  const COLOR_BLOCK_EDGE = '#57e1c3', COLOR_BLOCK_EDGE_HOT = '#c3b6ff';
+  const COLOR_SUGGEST = '#ffca7a';
+  const COLOR_LINE = '#ecfffa', COLOR_LINE_SEL = '#ffffff', COLOR_LINE_PAINT = '#ffe08a';
 
   function roundRectPath(x, y, rw, rh, r) {
     r = Math.max(0, Math.min(r, rw / 2, rh / 2));
@@ -1488,8 +1552,8 @@
         ctx2d.strokeStyle = selected ? '#ffffff' : (isNoteDrag ? COLOR_BLOCK_EDGE_HOT : COLOR_BLOCK_EDGE);
         if (selected) {
           ctx2d.save();
-          ctx2d.shadowColor = 'rgba(91,140,255,.72)';
-          ctx2d.shadowBlur = 10;
+          ctx2d.shadowColor = 'rgba(157,128,255,.55)';
+          ctx2d.shadowBlur = 4;
           ctx2d.stroke();
           ctx2d.restore();
         } else {
@@ -1520,7 +1584,7 @@
           ctx2d.setLineDash([]);
         }
 
-        if (selected && (bx1 - bx0) > 54) {
+        if (selected && S.rowHeight >= 25 && (bx1 - bx0) > 54) {
           const editedCenter = seg.medianMidi + shift + medianLineOffset(seg);
           const centerDev = (editedCenter - Math.round(editedCenter)) * 100;
           const label = signedCents(centerDev);
@@ -1555,11 +1619,6 @@
           ctx2d.strokeStyle = COLOR_SUGGEST;
           ctx2d.stroke();
           ctx2d.setLineDash([]);
-          if (bx1 - bx0 > 14) {
-            ctx2d.fillStyle = COLOR_SUGGEST;
-            ctx2d.font = '10px -apple-system,sans-serif';
-            ctx2d.fillText('🎯', bx0 + 2, suggTop + S.rowHeight - 5);
-          }
         }
       }
 
@@ -1608,14 +1667,17 @@
       }
 
       // note label above the block if wide enough
-      if (x1 - x0 > 26) {
+      if (x1 - x0 > 26 && blockTop >= S.rulerHeight + 15 && (selected || S.rowHeight >= 14)) {
         ctx2d.fillStyle = 'rgba(10,11,15,0.55)';
         const label = PE.midiToNoteName(blockRow) + (shift !== 0 ? (shift > 0 ? ' +' : ' ') + shift.toFixed(shift % 1 === 0 ? 0 : 1) + 'st' : '');
         ctx2d.font = '10px -apple-system,sans-serif';
         const tw = ctx2d.measureText(label).width;
-        ctx2d.fillRect(Math.max(0, x0) + 2, blockTop - 15, tw + 6, 13);
-        ctx2d.fillStyle = '#e8e9ee';
-        ctx2d.fillText(label, Math.max(0, x0) + 5, blockTop - 5);
+        const labelX = Math.max(22, x0) + 2;
+        if (labelX + tw + 6 <= w && labelX < x1) {
+          ctx2d.fillRect(labelX, blockTop - 15, tw + 6, 13);
+          ctx2d.fillStyle = '#e8e9ee';
+          ctx2d.fillText(label, labelX + 3, blockTop - 5);
+        }
       }
     }
   }
@@ -1624,7 +1686,7 @@
     const t = getPlayheadTime();
     const x = xForTime(t);
     if (x >= 0 && x <= w) {
-      ctx2d.strokeStyle = '#ff6b6b';
+      ctx2d.strokeStyle = '#ff809e';
       ctx2d.lineWidth = 2;
       ctx2d.beginPath(); ctx2d.moveTo(x, 0); ctx2d.lineTo(x, h); ctx2d.stroke();
     }
@@ -1643,8 +1705,7 @@
         ctx2d.beginPath(); ctx2d.moveTo(rx, 0); ctx2d.lineTo(rx, h); ctx2d.stroke();
         ctx2d.setLineDash([]);
         ctx2d.fillStyle = COLOR_SUGGEST;
-        ctx2d.font = '10px -apple-system,sans-serif';
-        ctx2d.fillText('🎯', rx + 3, S.rulerHeight + 12);
+        ctx2d.fillRect(rx - 3, S.rulerHeight, 6, 6);
       }
     }
   }
@@ -1717,19 +1778,19 @@
       const frameDt = (hopSize || 512) / (S.analysisSampleRate || S.sr);
       let center = Math.round((t - times[0]) / frameDt);
       center = Math.max(seg.startFrame, Math.min(seg.endFrame - 1, center));
-      let best = -1, bestDt = Infinity;
+      let nearestFrame = -1, bestDt = Infinity;
       for (let radius = 0; radius <= 4; radius++) {
         const ia = center - radius, ib = center + radius;
         if (ia >= seg.startFrame && ia < seg.endFrame && voiced[ia] && f0s[ia] > 0) {
           const d = Math.abs(times[ia] - t);
-          if (d < bestDt) { bestDt = d; best = ia; }
+          if (d < bestDt) { bestDt = d; nearestFrame = ia; }
         }
         if (radius && ib >= seg.startFrame && ib < seg.endFrame && voiced[ib] && f0s[ib] > 0) {
           const d = Math.abs(times[ib] - t);
-          if (d < bestDt) { bestDt = d; best = ib; }
+          if (d < bestDt) { bestDt = d; nearestFrame = ib; }
         }
       }
-      if (best >= 0) nearestY = yForMidi(PE.freqToMidi(f0s[best]) + frameShift(seg, best));
+      if (nearestFrame >= 0) nearestY = yForMidi(PE.freqToMidi(f0s[nearestFrame]) + frameShift(seg, nearestFrame));
       if (nearestY == null) continue;
       const dy = Math.abs(nearestY - py);
       if (dy <= hitPad && dy < bestDist) { bestDist = dy; best = seg; }
@@ -1806,7 +1867,6 @@
 
   function updateSplitBtnUI() {
     $('splitBtn').classList.toggle('armed', S.splitArmed);
-    $('splitBtn').innerHTML = `${S.splitArmed ? '✂️…' : '✂️'}<span class="toolLabel">分割</span>`;
     updateInteractionGuide();
   }
 
@@ -2061,7 +2121,12 @@
       pinchAnchorX = null;
     }
   }
-  canvas.addEventListener('touchend', endPinch, { passive: true });
+  canvas.addEventListener('touchend', (event) => {
+    // A tap is already handled by pointerup. Its compatibility click may
+    // otherwise hit a newly revealed control at the same screen position.
+    if (S.pitchTrack && event.cancelable) event.preventDefault();
+    endPinch(event);
+  }, { passive: false });
   canvas.addEventListener('touchcancel', cancelActiveInteraction, { passive: true });
   function cancelActiveInteraction() {
     if (activePointerId !== null) {
@@ -2210,6 +2275,7 @@
   // Note / Line mode toggle + split
   // ============================================================
   function setMode(mode) {
+    if (S.splitArmed) { S.splitArmed = false; updateSplitBtnUI(); }
     S.mode = mode;
     $('modeNoteBtn').classList.toggle('active', mode === 'note');
     $('modeLineBtn').classList.toggle('active', mode === 'line');
@@ -2228,7 +2294,7 @@
     S.autoPreviewEnabled = !S.autoPreviewEnabled;
     $('autoPreviewBtn').classList.toggle('accent', S.autoPreviewEnabled);
     $('autoPreviewBtn').setAttribute('aria-pressed', String(S.autoPreviewEnabled));
-    $('autoPreviewBtn').innerHTML = `${S.autoPreviewEnabled ? '🔊' : '🔈'}<span class="toolLabel">自動試聴</span>`;
+    $('autoPreviewBtn').textContent = S.autoPreviewEnabled ? '自動試聴 オン' : '自動試聴 オフ';
     toastMsg(S.autoPreviewEnabled ? '編集後の自動試聴: オン' : '編集後の自動試聴: オフ');
   });
 
@@ -2447,9 +2513,12 @@
     if (strengthRange) strengthRange.value = String(p);
     if (strengthValue) strengthValue.textContent = `${p}%`;
     if (autoCorrectLabel) autoCorrectLabel.textContent = `自動補正 ${p}%`;
+    inspCenter.textContent = `補正 ${p}%`;
     if (strengthPresets) {
       strengthPresets.querySelectorAll('.strengthPreset').forEach((btn) => {
-        btn.classList.toggle('active', Number(btn.dataset.strength) === p);
+        const active = Number(btn.dataset.strength) === p;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
       });
     }
     if (announce) toastMsg(`補正強度 ${p}%`);
@@ -2458,6 +2527,14 @@
   // ============================================================
   // Inspector
   // ============================================================
+  function setInspectorDetails(expanded) {
+    $('inspMore').setAttribute('aria-expanded', String(expanded));
+    $('inspMore').querySelector('span').textContent = expanded ? '微調整' : '詳細';
+    inspector.classList.toggle('details', expanded);
+    inspector.scrollTop = 0;
+  }
+  $('inspMore').addEventListener('click', () => setInspectorDetails(!inspector.classList.contains('details')));
+
   function hideInspector() {
     if (!inspector) return;
     inspector.classList.remove('show');
@@ -2469,6 +2546,7 @@
   function updateAccessibleNoteNav() {
     if (!accessibleNoteNav || !a11yPreviousNote || !a11yNextNote) return;
     const segments = S.segments;
+    inspPlay.disabled = S.selectedSegId == null || !segments?.[S.selectedSegId];
     accessibleNoteNav.hidden = !segments || segments.length === 0;
     if (!segments || !segments.length) return;
     const ordered = segments.slice().sort((a, b) => a.startTime - b.startTime);
@@ -2489,6 +2567,7 @@
     const next = current < 0 ? (direction > 0 ? 0 : ordered.length - 1) :
       Math.max(0, Math.min(ordered.length - 1, current + direction));
     showInspectorForSegment(ordered[next].id);
+    revealSelectedNote();
     render();
   }
 
@@ -2502,6 +2581,7 @@
   function showInspectorForSegment(id) {
     const seg = S.segments && S.segments.find ? S.segments.find(s => s.id === id) : null;
     if (!seg || !inspector) return;
+    if (S.selectedSegId !== id || inspector.getAttribute('aria-hidden') === 'true') setInspectorDetails(false);
     S.selectedSegId = id;
 
     // Force the element back into layout before updating content.
@@ -2527,16 +2607,15 @@
     }
   }
   function updateInspector() {
-    if (S.selectedSegId == null) { inspector.style.display = 'none'; updateAccessibleNoteNav(); return; }
+    if (S.selectedSegId == null) { hideInspector(); updateAccessibleNoteNav(); return; }
     const seg = S.segments.find(s => s.id === S.selectedSegId);
-    if (!seg) { inspector.style.display = 'none'; updateAccessibleNoteNav(); return; }
-    inspector.style.display = 'block';
+    if (!seg) { hideInspector(); updateAccessibleNoteNav(); return; }
     const formantRange = $('formantRange');
     formantRange.value = String(seg.formantSemitones || 0);
     $('formantValue').textContent = formantLabel(seg.formantSemitones || 0);
     const muteBtn = $('inspMute');
     muteBtn.setAttribute('aria-pressed', seg.muted ? 'true' : 'false');
-    muteBtn.textContent = seg.muted ? '🔈 ミュートを解除' : '🔇 このノートをミュート';
+    muteBtn.textContent = seg.muted ? 'ミュートを解除' : 'ミュート';
     const shift = currentShift(seg);
     const lineMedian = medianLineOffset(seg);
     const beforeMidi = seg.medianMidi;
@@ -2546,8 +2625,8 @@
     const selectedPosition = orderedSegments.findIndex(item => item.id === seg.id) + 1;
     inspNote.textContent = PE.midiToNoteName(targetMidi);
     const totalShiftCents = (shift + lineMedian) * 100;
-    const targetDevCents = (afterMidi - targetMidi) * 100;
-    inspOffset.textContent = `${signedCents(totalShiftCents)} 補正 / 目標から ${signedCents(targetDevCents)} / 強度 ${Math.round(S.correctionStrength * 100)}%`;
+    inspOffset.textContent = signedCents(totalShiftCents);
+    inspOffset.title = `目標から ${signedCents((afterMidi - targetMidi) * 100)}`;
     inspBefore.textContent = pitchStatLabel(beforeMidi);
     inspAfter.textContent = pitchStatLabel(afterMidi);
     inspTarget.textContent = PE.midiToNoteName(targetMidi);
@@ -2647,7 +2726,7 @@
       toastMsg('試聴を開始できませんでした。もう一度タップしてください。', 3000, true);
     });
   });
-  document.querySelectorAll('#inspector .rowBtns button').forEach((btn) => {
+  document.querySelectorAll('#inspector button[data-d]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (S.selectedSegId == null) return;
       const seg = S.segments.find(s => s.id === S.selectedSegId);
@@ -3268,7 +3347,7 @@
       if (IS_IOS || IS_ANDROID) {
         pendingExportFile = outFile;
         setExportAction(btn, canShareFile ? 'share' : 'download');
-        toastMsg('WAVの準備ができました。下のボタンをもう一度タップしてください。', 5000);
+        toastMsg('WAVの準備ができました。右上の「' + (canShareFile ? '共有' : '保存WAV') + '」をタップしてください。', 5000);
         return;
       }
 
