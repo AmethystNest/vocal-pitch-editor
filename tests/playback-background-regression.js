@@ -11,7 +11,7 @@ function extract(from, until) {
   return source.slice(start, end);
 }
 const referenceCode = extract('  async function playReference() {', '  // Generic monotonic-time interpolation');
-const playbackCode = extract('  async function startPlayback(skipFlush = false) {', "  $('playBtn').addEventListener('click'");
+const playbackCode = extract('  function seekTo(t) {', "  $('playBtn').addEventListener('click'");
 const visibilityCode = extract("  document.addEventListener('visibilitychange', () => {", "  window.addEventListener('pageshow'");
 const pending = [];
 const listeners = {};
@@ -22,9 +22,12 @@ const S = {
   origChannels: [new Float32Array(1)], editedBuffer: {duration: 3},
   refAlignXs: null, playing: false, refPlaying: false, playStartOffsetSec: 0,
   audioRevision: 0, editRevision: 0, pendingResynthSet: new Set(),
-  audioCtx: {currentTime: 0, destination: {}, createBufferSource() {
-    return {connect() {}, start() {started++;}, stop() {stopped++;}};
-  }}
+  audioCtx: {currentTime: 0, sampleRate: 48000, destination: {},
+    createGain() { return {connect() {}, disconnect() {}}; },
+    createBufferSource() {
+      return {connect() {}, disconnect() {}, start() {started++;}, stop() {stopped++;}};
+    }
+  }
 };
 let started = 0, stopped = 0;
 const context = {
@@ -80,5 +83,22 @@ async function resolveNext() {
   await newMain;
   assert.equal(started, 3, 'fresh main playback starts');
   assert.equal(S.playing, true);
-  console.log('playback-background-regression: PASS (main/reference background, cancellation and supersession)');
+  context.stopPlayback();
+  for (const newerFirst of [false, true]) {
+    const olderMain = context.startPlayback();
+    const newerGuide = context.playReference();
+    const wakeMain = pending.shift(), wakeGuide = pending.shift();
+    const before = started;
+    if (newerFirst) {
+      wakeGuide(); await newerGuide;
+      wakeMain(); await olderMain;
+    } else {
+      wakeMain(); await olderMain;
+      wakeGuide(); await newerGuide;
+    }
+    assert.equal(started, before + 1, 'only the newest transport request starts');
+    assert(!S.playing && S.refPlaying, 'a pending main must not overlap the new guide');
+    context.stopReference();
+  }
+  console.log('playback-background-regression: PASS (background, cancellation, cross-transport supersession)');
 })().catch(err => { console.error(err); process.exitCode = 1; });

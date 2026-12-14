@@ -5,7 +5,7 @@ for a 320px-wide mobile viewport, BROWSER=mobile-long
 to exercise long-file memory handling, or BROWSER=pwa-offline to verify offline use.
 BROWSER=mobile-share-fallback, BROWSER=mobile-share-cancel and BROWSER=mobile-share-success simulate iOS share-sheet outcomes.
 BROWSER=mobile-mp3, BROWSER=mobile-m4a and BROWSER=mobile-aac cover compressed audio; these modes require FFmpeg.
-Chromium simulations do not replace iPhone hardware testing.
+BROWSER=mobile-android exercises Android UA paths in Chromium; no mode proves physical iOS or Android behavior.
 """
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,10 +23,21 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 ROOT=Path(__file__).resolve().parents[1]
 @contextmanager
-def serve(https=False):
+def serve(https=False,sw_fixture=None):
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(ROOT),**kwargs)
         def log_message(self,*args):pass
+        def do_GET(self):
+            body=sw_fixture.get(self.path) if sw_fixture else None
+            if body:
+                # Only this temporary HTTPS server changes, never the working tree.
+                self.send_response(200)
+                self.send_header('Content-Type','text/javascript' if self.path=='/sw.js' else 'text/html')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers();self.wfile.write(body)
+                return
+            super().do_GET()
         def guess_type(self,path):
             if path.endswith(('.js','.mjs')): return 'text/javascript'
             return mimetypes.guess_type(path)[0] or 'application/octet-stream'
@@ -120,8 +131,9 @@ def prepare_mobile_download(page):
 
 def main():
     browser_name=os.environ.get('BROWSER','chromium').lower()
-    with TemporaryDirectory() as temp,serve(https=browser_name=='pwa-offline') as url,sync_playwright() as pw:
-        mobile_modes=('mobile','mobile-se','mobile-mini','mobile-long','mobile-cycle','mobile-share-fallback','mobile-share-cancel','mobile-share-success','mobile-mp3','mobile-m4a','mobile-aac','webkit')
+    sw_fixture={}
+    with TemporaryDirectory() as temp,serve(https=browser_name=='pwa-offline',sw_fixture=sw_fixture) as url,sync_playwright() as pw:
+        mobile_modes=('mobile','mobile-android','mobile-se','mobile-mini','mobile-long','mobile-cycle','mobile-share-fallback','mobile-share-cancel','mobile-share-success','mobile-mp3','mobile-m4a','mobile-aac','webkit')
         mobile_share_modes=('mobile-share-fallback','mobile-share-cancel','mobile-share-success')
         expected_seconds=75.2 if browser_name=='mobile-long' else 1.4
         wav=Path(temp)/'tone.wav';tone(wav,seconds=expected_seconds)
@@ -166,10 +178,12 @@ def main():
             encoded=subprocess.run(encode_args,capture_output=True,text=True)
             assert encoded.returncode==0 and audio_file.is_file(), f'could not create {audio_file.suffix} fixture: {encoded.stderr}'
         if browser_name=='webkit':
-            browser=pw.webkit.launch(headless=True)
+            browser=pw.webkit.launch(headless=True, executable_path=os.environ.get('WEBKIT_PATH'))
         else:
             chromium_path=os.environ.get('CHROMIUM_PATH')
             launch_args=dict(headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--autoplay-policy=no-user-gesture-required'])
+            if browser_name=='mobile-android':
+                launch_args['args'][-1]='--autoplay-policy=user-gesture-required'
             if browser_name=='pwa-offline':
                 launch_args['args'].append('--ignore-certificate-errors')
             if chromium_path:
@@ -206,6 +220,9 @@ def main():
                     'Mobile/15E148 Safari/604.1'
                 ),
             )
+        if browser_name=='mobile-android':
+            context_args['user_agent']=('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 '
+                '(KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36')
         context=browser.new_context(**context_args)
         page=context.new_page()
         if browser_name=='webkit':
@@ -299,10 +316,27 @@ def main():
         if browser_name=='pwa-offline':
             page.wait_for_function("navigator.serviceWorker?.controller !== null",timeout=15000)
             page.evaluate("navigator.serviceWorker.ready")
+            page.wait_for_function("document.querySelector('#appVersion').textContent.includes('バージョン')",timeout=10000)
+            original=page.evaluate("async () => (await caches.keys()).filter(k=>k.startsWith('vocal-pitch-editor-'))")
+            assert len(original)==1 and page.locator('#updateBanner').is_hidden(), 'first install must not show an update notice'
+            # Simulate an interrupted deployment: new HTML reaches the server
+            # while the active worker still owns the old JS. Do not mix them.
+            sw_fixture['/']=(ROOT/'index.html').read_bytes().replace(b'<html ',b'<html data-release="next" ',1)
+            page.reload(wait_until='load')
+            assert not page.locator('html').get_attribute('data-release'), 'mixed new HTML with the installed JS'
+            sw_fixture['/index.html']=sw_fixture['/']
+            updated=original[0]+'-test'
+            sw_fixture['/sw.js']=(ROOT/'sw.js').read_text(encoding='utf-8').replace(original[0],updated,1).encode()
+            page.evaluate("async () => { const reg=await navigator.serviceWorker.ready; await reg.update(); }")
+            page.wait_for_function("!document.querySelector('#updateBanner').hidden && navigator.serviceWorker.controller?.state==='activated'",timeout=15000)
+            active=page.evaluate("async () => (await caches.keys()).filter(k=>k.startsWith('vocal-pitch-editor-'))")
+            assert active==[updated], f'new cache did not replace the old shell: {active}'
+            page.locator('#updateLaterBtn').click()
             context.set_offline(True)
             page.reload(wait_until='load',timeout=15000)
             page.wait_for_selector('#fileInput',state='attached',timeout=5000)
             assert page.locator('#emptyUpload').is_visible(), 'cached app shell did not render offline'
+            assert page.locator('html').get_attribute('data-release')=='next', 'new offline shell was not activated'
             offline_pwa=page.evaluate("""async () => {
                 const manifest=await (await fetch('./manifest.webmanifest')).json();
                 const icon=await fetch('./icon-512.png');
@@ -328,7 +362,12 @@ def main():
             assert metrics['documentWidth']<=metrics['width'], f'horizontal overflow on mobile: {metrics}'
             assert metrics['touchPoints']>0 or browser_name=='webkit', f'touch input unavailable: {metrics}'
             assert metrics['essentialButtonsVisible'], f'essential mobile controls are not visible: {metrics}'
-            toolbar_targets=page.locator('#topbar button').evaluate_all("els => els.map(el => ({id:el.id || el.getAttribute('aria-label'),width:el.getBoundingClientRect().width,height:el.getBoundingClientRect().height}))")
+            full=page.locator('#fullscreenBtn')
+            if browser_name=='mobile-android':
+                assert full.is_visible() and full.locator('.toolLabel').count()==1, 'Android fullscreen button missing its label'
+            else:
+                assert full.is_hidden(), 'unavailable fullscreen button takes toolbar space on iOS'
+            toolbar_targets=page.locator('#topbar button:not([hidden])').evaluate_all("els => els.map(el => ({id:el.id || el.getAttribute('aria-label'),width:el.getBoundingClientRect().width,height:el.getBoundingClientRect().height}))")
             undersized_toolbar=[target for target in toolbar_targets if target['width']<43.5 or target['height']<43.5]
             assert not undersized_toolbar, f'mobile toolbar has undersized touch targets: {undersized_toolbar}'
             page.wait_for_function("document.querySelector('#topbar').classList.contains('has-overflow-right')",timeout=3000)
@@ -467,7 +506,7 @@ def main():
             assert page.locator('#fileInput').evaluate('(input) => input.value') == '', 'main file picker value was not cleared after selection'
         assert not errors, f'JS errors: {errors}'
         assert not console_errors, f'Console errors: {console_errors}'
-        if browser_name in ('mobile','mobile-se','mobile-mini','mobile-cycle','mobile-mp3','mobile-m4a','mobile-aac'):
+        if browser_name in ('mobile','mobile-android','mobile-se','mobile-mini','mobile-cycle','mobile-mp3','mobile-m4a','mobile-aac'):
             # A short iPhone-UA guide exercises the combined-memory guard,
             # transferred mono analysis PCM, and full-rate reference playback.
             if browser_name=='mobile-mini':
@@ -544,7 +583,7 @@ def main():
             assert page.locator('#inspOffset').inner_text()!=keyboard_offset, 'keyboard pitch correction did not change the selected note'
             page.locator('#undoBtn').tap()
             page.wait_for_function("document.querySelector('#undoBtn').disabled === true",timeout=5000)
-            if browser_name in ('mobile','mobile-se','mobile-mini'):
+            if browser_name in ('mobile','mobile-android','mobile-se','mobile-mini'):
                 # Verify actual previous/next navigation across separate notes,
                 # including the screen-reader focus layout on compact phones.
                 sequence=Path(temp)/'three-notes.wav';tone_sequence(sequence)
@@ -577,7 +616,7 @@ def main():
             assert canvas_box and canvas_box['width']>0 and canvas_box['height']>0
             canvas.tap(position={'x':canvas_box['width']/2,'y':canvas_box['height']/2})
             page.wait_for_function("document.querySelector('#inspector').classList.contains('show')",timeout=5000)
-            mobile_targets=page.locator('#inspector .closeX, #inspector .inspActionBtn, #inspector .strengthPreset, #inspector .strengthRange, #inspector .rowBtns button, #inspector .resetBtn, #inspector .playSegBtn').evaluate_all("els => els.map(el => ({id:el.id || el.className, height:el.getBoundingClientRect().height, width:el.getBoundingClientRect().width}))")
+            mobile_targets=page.locator('#inspector .closeX, #inspector .scaleRow select, #inspector .inspActionBtn, #inspector .strengthPreset, #inspector .strengthRange, #inspector .rowBtns button, #inspector .resetBtn, #inspector .playSegBtn').evaluate_all("els => els.map(el => ({id:el.id || el.className, height:el.getBoundingClientRect().height, width:el.getBoundingClientRect().width}))")
             too_small=[target for target in mobile_targets if target['height']<43.5 or target['width']<43.5]
             assert not too_small, f'mobile pitch inspector has undersized touch targets: {too_small}'
             if browser_name=='mobile-mini':
@@ -596,6 +635,17 @@ def main():
             page.set_viewport_size({'width':portrait_size['height'],'height':portrait_size['width']})
             page.wait_for_function('(size) => innerWidth === size.width && innerHeight === size.height',arg={'width':portrait_size['height'],'height':portrait_size['width']},timeout=5000)
             page.wait_for_function("() => { const c=document.querySelector('#rollCanvas'), w=document.querySelector('#rollWrap'), d=Math.min(devicePixelRatio||1,2); return c.width===Math.round(w.clientWidth*d) && c.height===Math.round(w.clientHeight*d); }",timeout=5000)
+            if browser_name=='mobile-android':
+                # Synthetic CSS insets, not a physical display cut-out.
+                page.evaluate("""() => {
+                    document.documentElement.style.setProperty('--safe-left','44px');
+                    document.documentElement.style.setProperty('--safe-right','32px');
+                    window.dispatchEvent(new Event('resize'));
+                }""")
+                assert page.evaluate("""() => ['topbar','rollCanvas','inspector'].every(id=>{
+                    const r=document.getElementById(id).getBoundingClientRect();
+                    return r.left>=44 && r.right<=innerWidth-32;
+                })"""), 'landscape controls crossed synthetic safe-area boundaries'
             landscape_metrics=page.evaluate("() => ({width:innerWidth,height:innerHeight,documentWidth:document.documentElement.scrollWidth})")
             assert landscape_metrics['documentWidth']<=landscape_metrics['width'], f'horizontal overflow after mobile rotation: {landscape_metrics}'
             landscape_inspector=page.locator('#inspector').bounding_box()
@@ -614,6 +664,8 @@ def main():
             page.wait_for_function("document.querySelector('#undoBtn').disabled === false",timeout=5000)
             corrected_offset=page.locator('#inspOffset').inner_text()
             assert corrected_offset!=initial_offset, f'touch pitch edit had no effect: {initial_offset}'
+            if browser_name=='mobile-android':
+                page.evaluate("document.documentElement.style.removeProperty('--safe-left');document.documentElement.style.removeProperty('--safe-right')")
             page.set_viewport_size(portrait_size)
             page.wait_for_function('(size) => innerWidth === size.width && innerHeight === size.height',arg=portrait_size,timeout=5000)
             did_pitch_edit=True
@@ -636,8 +688,11 @@ def main():
             # accepted a silenced note, whose dither noise crosses zero often.
             expected_hz=220*2**(50/1200)
             assert abs(edited_hz-expected_hz)<2.5, f'touch pitch edit did not reach exported PCM: {edited_hz:.1f} Hz (expected {expected_hz:.1f} Hz)'
+            if browser_name in ('mobile-android','mobile-mini'):
+                prepare_mobile_download(page)
             page.locator('#undoBtn').tap()
             page.wait_for_function("document.querySelector('#undoBtn').disabled === true",timeout=5000)
+            assert page.locator('#exportBtn').get_attribute('data-export-action') is None, 'Undo retained a stale WAV'
 
         # Measure the post-Undo output too; it must return near the 220 Hz source.
         if did_pitch_edit:
@@ -672,7 +727,7 @@ def main():
             page.locator('#undoBtn').tap()
             page.wait_for_function("document.querySelector('#undoBtn').disabled === true",timeout=5000)
 
-            if browser_name in ('mobile','mobile-se','mobile-mini'):
+            if browser_name in ('mobile','mobile-android','mobile-se','mobile-mini'):
                 # Two actual touch points exercise the pinch-to-zoom handler;
                 # the canvas image must be redrawn at the new time scale.
                 cdp=context.new_cdp_session(page)
@@ -685,6 +740,11 @@ def main():
                     let h=2166136261; for(let i=0;i<x.length;i+=4){h^=x[i];h=Math.imul(h,16777619)} return h>>>0;
                 }"""
                 before_zoom=page.evaluate(signature)
+                cdp.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':pinch_x-22,'y':pinch_y,'id':1},{'x':pinch_x+22,'y':pinch_y,'id':2}]})
+                cdp.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':pinch_x-45,'y':pinch_y,'id':1},{'x':pinch_x+45,'y':pinch_y,'id':2}]})
+                assert page.evaluate(signature)!=before_zoom, 'pinch cancellation fixture did not zoom'
+                cdp.send('Input.dispatchTouchEvent',{'type':'touchCancel','touchPoints':[]})
+                assert page.evaluate(signature)==before_zoom, 'interrupted pinch did not restore its starting viewport'
                 cdp.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':pinch_x-22,'y':pinch_y,'id':1},{'x':pinch_x+22,'y':pinch_y,'id':2}]})
                 cdp.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':pinch_x-55,'y':pinch_y-35,'id':1},{'x':pinch_x+55,'y':pinch_y,'id':2}]})
                 cdp.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]})
@@ -716,7 +776,7 @@ def main():
                 # after the drag threshold. Cancelling that gesture must put
                 # the viewport back where it started, even though the pan
                 # origin is shifted to keep the note finger-anchored.
-                for interruption in ('visibilitychange','pagehide','orientationchange'):
+                for interruption in ('visibilitychange','pagehide','orientationchange','lostpointercapture'):
                     before_interrupt=page.evaluate(signature)
                     page.evaluate("""({x,y,id}) => {
                         const c=document.querySelector('#rollCanvas');
@@ -729,9 +789,11 @@ def main():
                         page.evaluate("window.__testDocumentHidden=true; document.dispatchEvent(new Event('visibilitychange'))")
                     elif interruption=='orientationchange':
                         page.evaluate("window.dispatchEvent(new Event('orientationchange'))")
+                    elif interruption=='lostpointercapture':
+                        page.evaluate("document.querySelector('#rollCanvas').dispatchEvent(new PointerEvent('lostpointercapture',{pointerId:10,pointerType:'touch'}))")
                     else:
                         page.evaluate("window.dispatchEvent(new Event('pagehide'))")
-                    page.evaluate("""({x,y,id}) => document.querySelector('#rollCanvas').dispatchEvent(new PointerEvent('pointercancel',{bubbles:true,pointerId:id,pointerType:'touch',clientX:x-45,clientY:y}))""",{'x':cancel_x,'y':cancel_y,'id':10})
+                    # No unconditional pointercancel: that would mask missing interruption handlers.
                     page.wait_for_timeout(250 if interruption=='orientationchange' else 100)
                     after_interrupt=page.evaluate(signature)
                     if interruption!='orientationchange':
@@ -755,14 +817,30 @@ def main():
             page.wait_for_function("document.querySelector('#refPlayBtn').textContent.includes('⏸')",timeout=5000)
             page.locator('#refPlayBtn').tap()
             page.wait_for_function("document.querySelector('#refPlayBtn').textContent.includes('▶')",timeout=5000)
+            # Interrupt a formant drag between input and change, with controls
+            # still open and the prior song's export prepared.
+            canvas.tap(position={'x':canvas_box['width']*.4,'y':canvas_box['height']/2})
+            page.wait_for_selector('#inspector.show',timeout=3000)
+            page.locator('#formantRange').evaluate("r=>{r.value='2';r.dispatchEvent(new Event('input'))}")
+            page.locator('#splitBtn').tap()
+            prepare_mobile_download(page)
             replacement=Path(temp)/'replacement.wav'
             tone(replacement,seconds=expected_seconds,hz=330)
             page.locator('#fileInput').set_input_files(str(replacement))
             page.wait_for_function("document.querySelector('#fileNameLabel').textContent.includes('replacement.wav') && document.querySelector('#exportBtn').disabled === false",timeout=45000)
+            assert page.locator('#exportBtn').get_attribute('data-export-action') is None, 'prior WAV survived session replacement'
             assert page.locator('#refPlayBtn').is_disabled(), 'old reference audio remained enabled after replacement'
             assert page.locator('#undoBtn').is_disabled(), 'old edit history remained available after replacement'
             assert not errors, f'JS errors after replacing the audio session: {errors}'
             assert not console_errors, f'Console errors after replacing the audio session: {console_errors}'
+            assert page.locator('#inspector').is_hidden() and not page.locator('#a11yStatus').text_content(), 'old inspector survived import'
+            assert page.locator('#splitBtn').get_attribute('aria-pressed')=='false', 'split remained armed on a different song'
+            canvas.focus();canvas.press('ArrowRight')
+            page.wait_for_selector('#inspector.show',timeout=3000)
+            new_note=page.locator('#inspNote').text_content()
+            page.locator('#formantRange').evaluate("r=>{r.value='1';r.dispatchEvent(new Event('input'));r.dispatchEvent(new Event('change'))}")
+            page.locator('#undoBtn').tap()
+            assert page.locator('#inspNote').text_content()==new_note=='E4', 'formant Undo restored notes from the previous song'
             final_expected_hz=330
             page.locator('#fileInput').set_input_files(str(replacement))
             page.wait_for_function("document.querySelector('#fileNameLabel').textContent.includes('replacement.wav') && document.querySelector('#exportBtn').disabled === false",timeout=45000)
@@ -782,10 +860,17 @@ def main():
             page.wait_for_function("window.__testAudioContexts?.at(-1)?.state === 'running'",timeout=5000)
             page.locator('#playBtn').tap()
             page.wait_for_function("document.querySelector('#playBtn').textContent.includes('停止')",timeout=10000)
+        if browser_name in ('mobile-android','mobile-mini'):
+            page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+            assert '再生' in page.locator('#playBtn').text_content(), 'pagehide left the active source playing'
+            old_count=page.evaluate("async () => {await window.__testAudioContexts.at(-1).close(); return window.__testAudioContexts.length;}")
+            page.evaluate("window.dispatchEvent(new Event('pageshow'))")
+            page.locator('#playBtn').tap()
+            page.wait_for_function("n=>window.__testAudioContexts.length===n+1 && window.__testAudioContexts.at(-1).state==='running' && document.querySelector('#playBtn').textContent.includes('停止')",arg=old_count,timeout=5000)
         if browser_name in mobile_modes: page.locator('#playBtn').tap()
         else: page.locator('#playBtn').click()
         page.wait_for_function("document.querySelector('#playBtn').textContent.includes('再生')",timeout=10000)
-        if browser_name in ('mobile','mobile-se','mobile-mini'):
+        if browser_name in ('mobile','mobile-android','mobile-se','mobile-mini'):
             page.set_viewport_size({'width':844,'height':390})
             page.wait_for_function("document.querySelector('#rollCanvas').clientWidth > 500",timeout=5000)
             page.wait_for_timeout(250)
@@ -832,10 +917,9 @@ def main():
             assert not page.locator('#exportBtn').is_disabled(), 'export button stayed disabled after cancelling share'
             assert not unexpected_downloads, f'cancelled share unexpectedly triggered a download: {unexpected_downloads}'
             assert not errors and not console_errors, f'share cancellation raised browser errors: {errors}; {console_errors}'
-            print(f'browser-e2e: PASS ({browser_name} native share cancellation)')
-            browser.close()
-            return
-        if browser_name=='mobile-share-fallback':
+            assert page.locator('#exportBtn').get_attribute('data-export-action')=='download', 'cancel discarded the prepared WAV'
+            # Fall through to the common fresh-tap download and PCM validation.
+        elif browser_name=='mobile-share-fallback':
             page.locator('#exportBtn').tap()
             page.wait_for_function("document.querySelector('#exportBtn').dataset.exportAction === 'share'",timeout=45000)
             assert page.evaluate('window.__testShareCalls')==0, 'share was attempted before the fresh user tap'

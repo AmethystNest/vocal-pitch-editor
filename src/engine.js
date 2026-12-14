@@ -1483,6 +1483,7 @@
       while (first + 1 < marks.length && marks[first].time < seg.startTime) first++;
       let outTime = Math.max(seg.startTime, marks[first].time);
       let sourceHint = first;
+      let prevCellEnd = -1;
       let safety = 0;
 
       // Plain app segments carry no durationSec, so bound the loop by the
@@ -1493,7 +1494,7 @@
         const vHere = nearestFlag(outTime, times, voicedB);
         const pIn = inputPeriodAt(outTime, times, filledF0, defaultF0);
         let shiftSemi = plan.shiftAt(outTime);
-        if (!vHere) shiftSemi = 0;
+        if (!vHere) { shiftSemi = 0; prevCellEnd = -1; }
         const ratio = Math.min(2.0, Math.max(0.5, Math.pow(2, shiftSemi / 12)));
         const pOut = pIn / ratio;
         // Spectral-envelope (formant) ratio for this instant; 1 = untouched.
@@ -1530,13 +1531,7 @@
 
           const outCenter = Math.round(outTime * sr);
           const cellHalf = Math.max(1, Math.round(pOut * sr * 0.5));
-          const cellLo = Math.max(0, outCenter - cellHalf, Math.round(seg.startTime * sr));
-          const cellHi = Math.min(n, outCenter + cellHalf, Math.round(seg.endTime * sr));
-          if (cellHi > cellLo) {
-            const last = cells.length ? cells[cells.length - 1] : null;
-            if (last && cellLo <= last[1] + 2) last[1] = Math.max(last[1], cellHi);
-            else cells.push([cellLo, cellHi]);
-          }
+          let firstCovered = Infinity;
           for (const src of sources) {
             const m = src.mark;
             const srcCenter = m.sample;
@@ -1559,7 +1554,23 @@
               const grain = { start, gLo, gHi, oStart, grainLen, gain: src.gain };
               if (formantSemi) { grain.fmt = fmtRatio; grain.center = srcCenter - start; }
               grains.push(grain);
+              // The outermost Hann sample is zero unless the grain was clipped.
+              firstCovered = Math.min(firstCovered, oStart + (gLo === 0 ? 1 : 0));
             }
+          }
+          // The left edge of a cell is halfway back to the PREVIOUS
+          // synthesis mark. A rising F0 shortens the *next* period; using
+          // it on both sides opened tiny gaps and retriggered a 6 ms
+          // wet/dry fade on each cycle. Extend only into real grain support,
+          // never across an unvoiced mark or a resynthesis region boundary.
+          const nominalLo = Math.max(0, outCenter - cellHalf, Math.round(seg.startTime * sr));
+          const cellLo = prevCellEnd < 0 ? nominalLo : Math.min(nominalLo, Math.max(prevCellEnd, firstCovered));
+          const cellHi = Math.min(n, outCenter + cellHalf, Math.round(seg.endTime * sr));
+          prevCellEnd = cellHi;
+          if (cellHi > cellLo) {
+            const last = cells.length ? cells[cells.length - 1] : null;
+            if (last && cellLo <= last[1] + 2) last[1] = Math.max(last[1], cellHi);
+            else cells.push([cellLo, cellHi]);
           }
         }
         outTime += Math.max(1 / sr, pOut);
@@ -1630,11 +1641,12 @@
     return featherBlendMask(buildResynthBlendMaskRaw(sr, n, pitchTrack, segments, opts), sr);
   }
 
+  const blendRadius = sr => Math.max(8, Math.round(sr * 0.008));
   function featherBlendMask(mask, sr) {
-    return featherMask(mask, Math.max(8, Math.round(sr * 0.008)));
+    return featherMask(mask, blendRadius(sr));
   }
   function* featherBlendMaskGen(mask, sr) {
-    return yield* featherMaskGen(mask, Math.max(8, Math.round(sr * 0.008)));
+    return yield* featherMaskGen(mask, blendRadius(sr));
   }
 
   // The hard 0/1 mask, before feathering (split out so the iPhone chunked
@@ -1663,29 +1675,42 @@
     const hop = Math.max(1, Math.round(hopSec * sr));
     const plan = opts.shiftPlan || buildShiftPlan(segments, pitchTrack, opts);
     const voicedB = bridgeVoicing(voiced, 2);
+    // Keep the centre half of a rejected hop dry even after feathering.
+    const guard = blendRadius(sr) + Math.round(hop * 0.25);
+    let protectedUntil = 0;
     for (let fi = 0; fi < times.length; fi++) {
       if ((fi & 127) === 127) yield;
       if (!voicedB[fi]) continue;
       const prevVoiced = fi > 0 ? !!voicedB[fi - 1] : false;
       const nextVoiced = fi + 1 < voicedB.length ? !!voicedB[fi + 1] : false;
       if (!prevVoiced || !nextVoiced) continue;
-      if (clarity && clarity.length > fi && clarity[fi] > 0 && clarity[fi] < 0.84) continue;
+      const weak = clarity && clarity.length > fi && clarity[fi] > 0 && clarity[fi] < 0.84;
+      if (weak && !guideSignal) continue;
 
       const t = times[fi];
       const seg = plan.regionAt(t);
       if (!seg) continue;
 
       const center = Math.round(t * sr);
-      if (guideSignal && f0s && f0s[fi] > 0) {
-        const periodicity = localPeriodicity(guideSignal, center, sr / f0s[fi]);
-        // 0.30 is deliberately permissive for breathy singing, but rejects
-        // noise/consonant regions whose apparent YIN pitch is unstable.
-        if (periodicity < 0.30) continue;
+      // A bridged frame has no measured F0 or clarity; it is not evidence
+      // of voicing. Test the candidate period rather than skipping the gate.
+      const candidate = voiced[fi] ? f0s[fi] : (voiced[fi - 1] ? f0s[fi - 1] : f0s[fi - 2]);
+      if (guideSignal && candidate > 0) {
+        const periodicity = localPeriodicity(guideSignal, center, sr / candidate);
+        if ((!voiced[fi] && periodicity < 0.70) || (weak && periodicity < 0.30)) {
+          mask.fill(0, Math.max(0, center - guard), center);
+          protectedUntil = center + guard;
+          continue;
+        }
+        // A rapid glide can lower whole-frame clarity while its individual
+        // cycles remain very periodic. Recover only those cycles; keep the
+        // original permissive 0.30 gate for confident, breathy vowels.
+        if (periodicity < 0.30 || (weak && (clarity[fi] < 0.55 || periodicity < 0.85))) continue;
       }
 
       // Never let a frame spill outside its resynthesis region, where no
       // grains exist.
-      const lo = Math.max(0, center - (hop >> 1), Math.round(seg.startTime * sr));
+      const lo = Math.max(protectedUntil, center - (hop >> 1), Math.round(seg.startTime * sr));
       const hi = Math.min(n, center + ((hop + 1) >> 1), Math.round(seg.endTime * sr));
       for (let i = lo; i < hi; i++) mask[i] = 1;
     }
